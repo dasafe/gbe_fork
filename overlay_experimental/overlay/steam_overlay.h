@@ -178,16 +178,14 @@ class Steam_Overlay
     struct ScheduledAchievement {
         Overlay_Achievement ach;
         bool for_progress;
-        std::chrono::milliseconds trigger_time; // when the achievement was triggered
-        std::chrono::milliseconds scheduled_show_time; // when the notification should be shown
     };
     std::deque<ScheduledAchievement> achievement_queue{};
-    std::chrono::milliseconds last_scheduled_show_time{}; // tracks the last scheduled show time for spacing
+    std::chrono::steady_clock::time_point next_achievement{};
 
-    // VR achievement path (HMD toasts + dashboard tab). Null when EMU_OVERLAY off.
     std::unique_ptr<VROverlayBridge> vr_bridge{};
-    bool IsVRActive();
-    void process_vr_queue();
+    bool vr_font_loaded = false;
+    void load_vr_font();
+    VRToastImageRequest prepare_vr_achievement(ScheduledAchievement &item);
     // Dashboard tab list feed (mirrors the flat achievements window).
     bool vr_dashboard_list_dirty = true; // first render tick pushes (possibly empty) list
     void push_vr_dashboard_list();

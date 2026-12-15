@@ -20,7 +20,18 @@
 
 #ifdef EMU_OVERLAY
 
-#include "dll/base.h"
+// Forget the previous sample on focus loss or disconnect. A held button
+// must first be released before it can generate another rising edge.
+struct ControllerButtonState {
+    bool sampled = false;
+    bool held = false;
+    bool update(bool connected, bool down) {
+        const bool pressed = connected && sampled && down && !held;
+        sampled = connected;
+        held = down;
+        return pressed;
+    }
+};
 
 // Polls a game controller button and reports a single "pressed" rising edge,
 // so a controller can open/close the in-game overlay just like the
@@ -54,18 +65,16 @@ public:
 
     // Returns true exactly once per physical press (rising edge).
     bool Poll();
+    bool Enabled() const { return enabled_; }
+    void Reset() { for (auto &slot : slots_) slot = {}; }
 
 private:
     [[maybe_unused]] bool enabled_ = false;
     [[maybe_unused]] Button button_ = Button::Guide;
 
-    // Per-slot previous state, so a controller hot-swap / reconnect can't fake an edge.
-    [[maybe_unused]] bool prev_down_[4] = { false, false, false, false };
-    // Skip the very first sample, so a button already held at startup
-    // doesn't immediately toggle the overlay.
-    [[maybe_unused]] bool primed_ = false;
+    ControllerButtonState slots_[4]{};
 
-#ifdef __WINDOWS__
+#ifdef _WIN32
     bool LoadInput();
     unsigned short ButtonMask() const;
 

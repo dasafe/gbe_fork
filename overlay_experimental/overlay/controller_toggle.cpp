@@ -19,8 +19,9 @@
 
 #include "overlay/controller_toggle.h"
 
-#ifdef __WINDOWS__
+#ifdef _WIN32
 
+#include <windows.h>
 #include <xinput.h>
 
 namespace {
@@ -48,11 +49,11 @@ const wchar_t *const XI_DLL_CANDIDATES[] = {
 
 } // namespace
 
-#endif // __WINDOWS__
+#endif // _WIN32
 
 ControllerToggle::~ControllerToggle()
 {
-#ifdef __WINDOWS__
+#ifdef _WIN32
     if (input_lib_ != nullptr) {
         FreeLibrary(static_cast<HMODULE>(input_lib_));
         input_lib_ = nullptr;
@@ -62,54 +63,36 @@ ControllerToggle::~ControllerToggle()
 
 void ControllerToggle::Configure(bool enabled, Button button)
 {
+    Reset();
     enabled_ = enabled;
     button_ = button;
 
-#ifdef __WINDOWS__
+#ifdef _WIN32
     if (!enabled_) return;
 
     if (!LoadInput()) {
-        PRINT_DEBUG("controller toggle: XInput is not available, feature disabled");
         enabled_ = false;
         return;
     }
-
-    if (button_ == Button::Guide && !guide_available_) {
-        PRINT_DEBUG("controller toggle: the Guide button is unavailable on this runtime (no XInputGetStateEx), use 'start' or 'back' instead");
-    }
-    PRINT_DEBUG("controller toggle: enabled (button=%i, guide_available=%i)", static_cast<int>(button_), static_cast<int>(guide_available_));
+#else
+    enabled_ = false;
 #endif
 }
 
 bool ControllerToggle::Poll()
 {
-#ifdef __WINDOWS__
+#ifdef _WIN32
     if (!enabled_ || get_state_fn_ == nullptr) return false;
 
     auto get_state = reinterpret_cast<XInputGetStateFn>(get_state_fn_);
     const unsigned short mask = ButtonMask();
 
-    bool down[XI_MAX_COUNT] = { false, false, false, false };
-    for (DWORD i = 0; i < XI_MAX_COUNT; i++) {
-        XINPUT_STATE state{};
-        if (get_state(i, &state) != ERROR_SUCCESS) continue;
-        down[i] = (state.Gamepad.wButtons & mask) != 0;
-    }
-
-    // rising edge on any slot (a disconnected slot reports false, so a
-    // hot-swapped controller can't leave a stale "held" state behind)
     bool rising = false;
-    for (DWORD i = 0; i < XI_MAX_COUNT; i++) {
-        if (down[i] && !prev_down_[i]) rising = true;
-        prev_down_[i] = down[i];
+    for (DWORD i = 0; i < XI_MAX_COUNT; ++i) {
+        XINPUT_STATE state{};
+        const bool connected = get_state(i, &state) == ERROR_SUCCESS;
+        rising |= slots_[i].update(connected, (state.Gamepad.wButtons & mask) != 0);
     }
-
-    // ignore the first sample: a button already held at startup must not toggle
-    if (!primed_) {
-        primed_ = true;
-        return false;
-    }
-
     return rising;
 #else
     (void)enabled_;
@@ -118,11 +101,15 @@ bool ControllerToggle::Poll()
 #endif
 }
 
-#ifdef __WINDOWS__
+#ifdef _WIN32
 
 bool ControllerToggle::LoadInput()
 {
-    if (get_state_fn_ != nullptr) return true;
+    if (get_state_fn_ && (button_ != Button::Guide || guide_available_)) return true;
+    if (input_lib_) {
+        FreeLibrary(static_cast<HMODULE>(input_lib_));
+        input_lib_ = get_state_fn_ = nullptr;
+    }
 
     for (const auto dll_name : XI_DLL_CANDIDATES) {
         HMODULE mod = LoadLibraryW(dll_name);
@@ -139,7 +126,7 @@ bool ControllerToggle::LoadInput()
             guide_available_ = true;
             return true;
         }
-        if (get_state != nullptr) {
+        if (get_state != nullptr && button_ != Button::Guide) {
             input_lib_ = mod;
             get_state_fn_ = reinterpret_cast<void *>(get_state);
             guide_available_ = false;
@@ -162,6 +149,6 @@ unsigned short ControllerToggle::ButtonMask() const
     return 0;
 }
 
-#endif // __WINDOWS__
+#endif // _WIN32
 
 #endif // EMU_OVERLAY

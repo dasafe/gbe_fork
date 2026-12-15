@@ -1,4 +1,6 @@
 
+* VR achievement notifications now fall back to desktop on delivery failure. The SteamVR dashboard supports paging, localized text and saving toast settings.
+* Use fps_averaging_window_ms for a sliding time window (default 500 ms). The legacy fps_averaging_window setting still counts frames.
 * add an optional setting to open/close the in-game overlay with a game controller button (Home/Guide, Start, or Back) on Windows (`overlay::hotkeys` -> `controller_toggle_button`), empty/0/off/false disables it (disabled by default)
 * **[Detanup01]** Fix GetISteamGenericInterface when asking for Interface: STEAMTIMELINE_INTERFACE_V001
 * **[KGHTW]** Fixing Steam Datagram Error. 

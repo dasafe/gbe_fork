@@ -7,7 +7,7 @@
 // interfaces below are resolved via VR_GetGenericInterface().
 //
 // VTABLE LAYOUT is pinned to:
-//   IVROverlay_028  (OpenVR SDK master, ValveSoftware/openvr)
+//   IVROverlay_028  (OpenVR SDK v2.15.6, ValveSoftware/openvr)
 //   IVRSystem_026
 // Slot indices were counted directly from openvr.h and double-checked
 // against neighboring methods. Only the slots actually used carry real
@@ -21,6 +21,8 @@
 // only interface shapes/slots needed for interop (fair-use interop header).
 
 #include <cstdint>
+#include <cstddef>
+#include "dll/vr_runtime.h"
 
 #ifdef EMU_OVERLAY
 
@@ -49,9 +51,11 @@ static const uint32_t k_VREvent_MouseButtonDown = 301;
 static const uint32_t k_VREvent_MouseButtonUp = 302;
 static const uint32_t k_VRMouseButton_Left = 0x0001;
 
-// Minimal VREvent_t: header (12 bytes) + mouse payload at data offset.
-// Full VREvent_t is exactly 60 bytes (pack 8); only the mouse prefix is
-// ever read, other events are ignored by type id.
+static constexpr uint32_t k_VREvent_OverlayHidden = 501;
+static constexpr uint32_t k_VREvent_DashboardDeactivated = 503;
+
+// OpenVR preserves 4-byte packing on Linux/macOS. Windows aligns the
+// event payload to 8 bytes because the union contains six uint64_t fields.
 struct VREvent_Mouse_Compat_t {
     float x, y; // GL space: bottom-left of the texture is 0,0
     uint32_t button; // EVRMouseButton bitmask
@@ -61,18 +65,18 @@ struct VREvent_Compat_t {
     uint32_t event_type;
     TrackedDeviceIndex_t tracked_device_index;
     float event_age_seconds;
-    VREvent_Mouse_Compat_t mouse; // valid only for mouse events
-    uint8_t reserved[32]; // pad to the real 60-byte VREvent_t
+#ifdef _WIN32
+    alignas(8) VREvent_Mouse_Compat_t mouse;
+#else
+    VREvent_Mouse_Compat_t mouse;
+#endif
+    uint8_t reserved[32];
 };
-static_assert(sizeof(VREvent_Compat_t) == 60, "VREvent_t size must match openvr.h");
-
-enum EVRInitError {
-    VRInitError_None = 0,
-};
-
-enum EVRApplicationType {
-    VRApplication_Overlay = 2,
-};
+#ifdef _WIN32
+static_assert(offsetof(VREvent_Compat_t, mouse) == 16 && sizeof(VREvent_Compat_t) == 64);
+#else
+static_assert(offsetof(VREvent_Compat_t, mouse) == 12 && sizeof(VREvent_Compat_t) == 60);
+#endif
 
 enum ETrackedControllerRole {
     ControllerRole_Invalid = 0,
@@ -80,14 +84,17 @@ enum ETrackedControllerRole {
     ControllerRole_RightHand = 2,
 };
 
-enum EVROverlayError {
+enum EVROverlayError : int {
     VROverlayError_None = 0,
 };
 
-static const char * const k_IVROverlay_Version = "IVROverlay_028";
-static const char * const k_IVRSystem_Version = "IVRSystem_026";
-
-// --- IVRSystem_026 (only slot 18 is real) ---------------------------------
+struct TrackedDevicePose {
+    HmdMatrix34_t transform;
+    float velocity[3], angular_velocity[3];
+    int32_t tracking_result;
+    bool valid, connected;
+};
+static_assert(sizeof(TrackedDevicePose) == 80);
 
 class IVRSystem_026 {
 public:
@@ -103,7 +110,7 @@ public:
     virtual void _pad09() = 0;
     virtual void _pad10() = 0;
     virtual void _pad11() = 0;
-    virtual void _pad12() = 0;
+    virtual void GetDeviceToAbsoluteTrackingPose(int origin, float seconds, TrackedDevicePose *poses, uint32_t count) = 0;
     virtual void _pad13() = 0;
     virtual void _pad14() = 0;
     virtual void _pad15() = 0;
@@ -114,7 +121,7 @@ public:
     virtual TrackedDeviceIndex_t GetTrackedDeviceIndexForControllerRole(ETrackedControllerRole role) = 0;
 };
 
-// --- IVROverlay_028 (real slots: 0,1,3,20,22,35,43,44,45,48,50,52,63,67) ----
+// --- IVROverlay_028 (real slots: 0,1,3,20,22,35,43,44,45,48,50,52,62,63,67) ----
 
 class IVROverlay_028 {
 public:
@@ -137,7 +144,7 @@ public:
     virtual void _pad13() = 0;
     virtual void _pad14() = 0;
     virtual void _pad15() = 0;
-    virtual void _pad16() = 0;
+    virtual EVROverlayError SetOverlayAlpha(VROverlayHandle_t handle, float alpha) = 0;
     virtual void _pad17() = 0;
     virtual void _pad18() = 0;
     virtual void _pad19() = 0;
@@ -176,7 +183,6 @@ public:
     virtual void _pad46() = 0;
     virtual void _pad47() = 0;
     // slot 48: fills *pEvent when the overlay has a queued event.
-    // uncbVREvent must be sizeof(VREvent_t) == 60.
     virtual bool PollNextOverlayEvent(VROverlayHandle_t ulOverlayHandle, VREvent_Compat_t *pEvent, uint32_t uncbVREvent) = 0;
     virtual void _pad49() = 0;
     // slot 50: dashboard overlays need Mouse so the laser becomes mouse events.
@@ -193,7 +199,7 @@ public:
     virtual void _pad59() = 0;
     virtual void _pad60() = 0;
     virtual void _pad61() = 0;
-    virtual void _pad62() = 0;
+    virtual EVROverlayError SetOverlayRaw(VROverlayHandle_t handle, void *pixels, uint32_t width, uint32_t height, uint32_t bytes_per_pixel) = 0;
     // slot 63
     virtual EVROverlayError SetOverlayFromFile(VROverlayHandle_t ulOverlayHandle, const char *pchFilePath) = 0;
     virtual void _pad64() = 0;
@@ -202,11 +208,6 @@ public:
     // slot 67
     virtual EVROverlayError CreateDashboardOverlay(const char *pchOverlayKey, const char *pchOverlayFriendlyName, VROverlayHandle_t *pMainHandle, VROverlayHandle_t *pThumbnailHandle) = 0;
 };
-
-// C exports resolved via GetProcAddress/dlsym.
-typedef void *(*VR_Init_Fn)(EVRInitError *peError, EVRApplicationType eApplicationType);
-typedef void *(*VR_GetGenericInterface_Fn)(const char *pchInterfaceVersion, EVRInitError *peError);
-typedef const char *(*VR_GetVRInitErrorAsEnglishDescription_Fn)(EVRInitError error);
 
 } // namespace gbe_vr
 

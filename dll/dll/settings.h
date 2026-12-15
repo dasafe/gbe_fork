@@ -19,6 +19,7 @@
 #define SETTINGS_INCLUDE_H
 
 #include "base.h"
+#include "vr_config.h"
 
 struct IP_PORT;
 
@@ -203,22 +204,6 @@ struct Overlay_Appearance {
     static NotificationPosition translate_notification_position(const std::string &str);
 };
 
-// VR achievement toast placement (mirrors [overlay::vr] in configs.overlay.ini).
-// 0=left_wrist, 1=right_wrist, 2=head, 3=chest (knee-chest), 4=dashboard_only
-struct VROverlay_Config {
-    bool enable_vr_overlay = true;
-    int anchor = 0;
-    float width_m = 0.22f;
-    float offset_x = 0.0f;
-    float offset_y = 0.06f;
-    float offset_z = 0.0f;
-    float tilt_deg = 45.0f;
-    float duration_sec = -1.0f; // <=0 reuses desktop Notification_Duration_Achievement
-    bool suppress_desktop_achievements = true; // HMD-exclusive toasts in VR
-    bool fallback_to_head = true;
-    bool flip_image_y = false; // escape hatch if a runtime shows file images upside-down
-};
-
 struct Branch_Info {
     std::string name{};
     std::string description{};
@@ -377,7 +362,8 @@ public:
     bool disable_overlay_achievement_notification = false;
     bool disable_overlay_friend_notification = false;
     bool disable_overlay_achievement_progress = true;
-    unsigned overlay_fps_avg_window = 500;
+    unsigned overlay_fps_avg_window_ms = 500;
+    unsigned overlay_fps_avg_frames = 0; // legacy INI, zero selects the time window
     float overlay_stats_pos_x = 0.0f;
     float overlay_stats_pos_y = 0.0f;
     //warn people who use local save
@@ -429,7 +415,7 @@ public:
     int achievement_notification_delay_ms = 0;
 
     // VR achievement overlay (HMD toasts + dashboard tab)
-    VROverlay_Config vr_overlay_config{};
+    VROverlayConfig vr_overlay_config{};
 
     // game update check via SteamDB RSS
     bool check_for_game_updates = false;

@@ -31,6 +31,7 @@ constexpr const static char config_ini_overlay[] = "configs.overlay.ini";
 constexpr const static char config_ini_user[]    = "configs.user.ini";
 
 static CSimpleIniA ini{};
+static bool game_vr_settings = false;
 typedef struct IniValue {
     enum class Type {
         STR,
@@ -1731,78 +1732,38 @@ static void parse_overlay_general_config(class Settings *settings_client, class 
     settings_client->enable_screenshot = ini.GetBoolValue("overlay::general", "enable_screenshot", settings_client->enable_screenshot);
     settings_server->enable_screenshot = ini.GetBoolValue("overlay::general", "enable_screenshot", settings_server->enable_screenshot);
 
-    {
-        auto val = ini.GetLongValue("overlay::general", "fps_averaging_window", settings_client->overlay_fps_avg_window);
-        if (val > 0) {
-            settings_client->overlay_fps_avg_window = val;        
-        }
+    const long ms = ini.GetLongValue("overlay::general", "fps_averaging_window_ms", 0);
+    const long frames = ini.GetLongValue("overlay::general", "fps_averaging_window", 0);
+    if (ms > 0) {
+        settings_client->overlay_fps_avg_window_ms = static_cast<unsigned>(std::clamp(ms, 100L, 2000L));
+    } else if (frames > 0) {
+        settings_client->overlay_fps_avg_frames = static_cast<unsigned>(std::min(frames, 2000L));
     }
-
-    {
-        auto val = ini.GetLongValue("overlay::general", "fps_averaging_window", settings_server->overlay_fps_avg_window);
-        if (val > 0) {
-            settings_server->overlay_fps_avg_window = val;        
-        }
-    }
-
+    settings_server->overlay_fps_avg_window_ms = settings_client->overlay_fps_avg_window_ms;
+    settings_server->overlay_fps_avg_frames = settings_client->overlay_fps_avg_frames;
 }
 
-// overlay::vr -- HMD achievement toasts + dashboard tab
-static int parse_vr_anchor(const std::string &s, int fallback)
+static void parse_overlay_vr_config(Settings *client, Settings *server)
 {
-    std::string v = s;
-    for (auto &c : v) c = (char)::tolower((unsigned char)c);
-    if (v == "left_wrist" || v == "left" || v == "0") return 0;
-    if (v == "right_wrist" || v == "right" || v == "1") return 1;
-    if (v == "head" || v == "hmd" || v == "2") return 2;
-    if (v == "chest" || v == "knee-chest" || v == "knee_chest" || v == "body" || v == "3") return 3;
-    if (v == "dashboard_only" || v == "dashboard" || v == "none" || v == "4") return 4;
-    return fallback;
-}
-
-static void parse_overlay_vr_config(class Settings *settings_client, class Settings *settings_server)
-{
-    settings_client->vr_overlay_config.enable_vr_overlay = ini.GetBoolValue("overlay::vr", "enable_vr_overlay", settings_client->vr_overlay_config.enable_vr_overlay);
-    settings_server->vr_overlay_config.enable_vr_overlay = ini.GetBoolValue("overlay::vr", "enable_vr_overlay", settings_server->vr_overlay_config.enable_vr_overlay);
-
-    {
-        std::string a = ini.GetValue("overlay::vr", "vr_anchor", "");
-        if (!a.empty()) {
-            int anchor = parse_vr_anchor(a, settings_client->vr_overlay_config.anchor);
-            settings_client->vr_overlay_config.anchor = anchor;
-            settings_server->vr_overlay_config.anchor = anchor;
-        }
-    }
-
-    {
-        double w = ini.GetDoubleValue("overlay::vr", "vr_width_m", settings_client->vr_overlay_config.width_m);
-        if (w >= 0.08 && w <= 0.30) {
-            settings_client->vr_overlay_config.width_m = (float)w;
-            settings_server->vr_overlay_config.width_m = (float)w;
-        }
-    }
-
-    settings_client->vr_overlay_config.offset_x = (float)ini.GetDoubleValue("overlay::vr", "vr_offset_x", settings_client->vr_overlay_config.offset_x);
-    settings_server->vr_overlay_config.offset_x = settings_client->vr_overlay_config.offset_x;
-    settings_client->vr_overlay_config.offset_y = (float)ini.GetDoubleValue("overlay::vr", "vr_offset_y", settings_client->vr_overlay_config.offset_y);
-    settings_server->vr_overlay_config.offset_y = settings_client->vr_overlay_config.offset_y;
-    settings_client->vr_overlay_config.offset_z = (float)ini.GetDoubleValue("overlay::vr", "vr_offset_z", settings_client->vr_overlay_config.offset_z);
-    settings_server->vr_overlay_config.offset_z = settings_client->vr_overlay_config.offset_z;
-
-    settings_client->vr_overlay_config.tilt_deg = (float)ini.GetDoubleValue("overlay::vr", "vr_tilt_deg", settings_client->vr_overlay_config.tilt_deg);
-    settings_server->vr_overlay_config.tilt_deg = settings_client->vr_overlay_config.tilt_deg;
-
-    settings_client->vr_overlay_config.duration_sec = (float)ini.GetDoubleValue("overlay::vr", "vr_duration_sec", settings_client->vr_overlay_config.duration_sec);
-    settings_server->vr_overlay_config.duration_sec = settings_client->vr_overlay_config.duration_sec;
-
-    settings_client->vr_overlay_config.suppress_desktop_achievements = ini.GetBoolValue("overlay::vr", "vr_suppress_desktop_achievements", settings_client->vr_overlay_config.suppress_desktop_achievements);
-    settings_server->vr_overlay_config.suppress_desktop_achievements = ini.GetBoolValue("overlay::vr", "vr_suppress_desktop_achievements", settings_server->vr_overlay_config.suppress_desktop_achievements);
-
-    settings_client->vr_overlay_config.fallback_to_head = ini.GetBoolValue("overlay::vr", "vr_fallback_to_head", settings_client->vr_overlay_config.fallback_to_head);
-    settings_server->vr_overlay_config.fallback_to_head = ini.GetBoolValue("overlay::vr", "vr_fallback_to_head", settings_server->vr_overlay_config.fallback_to_head);
-
-    settings_client->vr_overlay_config.flip_image_y = ini.GetBoolValue("overlay::vr", "vr_flip_y", settings_client->vr_overlay_config.flip_image_y);
-    settings_server->vr_overlay_config.flip_image_y = ini.GetBoolValue("overlay::vr", "vr_flip_y", settings_server->vr_overlay_config.flip_image_y);
+    constexpr auto section = "overlay::vr";
+    auto &cfg = client->vr_overlay_config;
+    cfg.enable_vr_overlay = ini.GetBoolValue(section, "enable_vr_overlay", cfg.enable_vr_overlay);
+    cfg.anchor = parse_vr_anchor(ini.GetValue(section, "vr_anchor", "left_wrist"));
+    auto number = [&](const char *key, float fallback, double low, double high) {
+        double value = ini.GetDoubleValue(section, key, fallback);
+        return value >= low && value <= high ? static_cast<float>(value) : fallback;
+    };
+    cfg.width_m = number("vr_width_m", cfg.width_m, 0.08, 0.30);
+    cfg.offset_x = number("vr_offset_x", cfg.offset_x, -0.5, 0.5);
+    cfg.offset_y = number("vr_offset_y", cfg.offset_y, -0.5, 0.5);
+    cfg.offset_z = number("vr_offset_z", cfg.offset_z, -0.5, 0.5);
+    cfg.face_user = ini.GetBoolValue(section, "vr_face_user", cfg.face_user);
+    cfg.tilt_deg = number("vr_tilt_deg", cfg.tilt_deg, -360, 360);
+    cfg.duration_sec = number("vr_duration_sec", cfg.duration_sec, -1, 86400);
+    cfg.suppress_desktop_achievements = ini.GetBoolValue(section, "vr_suppress_desktop_achievements", cfg.suppress_desktop_achievements);
+    cfg.fallback_to_head = ini.GetBoolValue(section, "vr_fallback_to_head", cfg.fallback_to_head);
+    cfg.flip_image_y = ini.GetBoolValue(section, "vr_flip_y", cfg.flip_image_y);
+    server->vr_overlay_config = cfg;
 }
 
 // main::misc::steam_game_stats_reports_dir
@@ -2123,6 +2084,7 @@ static void load_all_config_settings()
             PRINT_DEBUG("result of parsing ini in local settings '%s' %i (success == 0)", config_file, (int)err);
             if (err == SI_OK) {
                 merge_ini(local_ini);
+                if (config_file == config_ini_overlay) game_vr_settings = local_ini.SectionExists("overlay::vr");
             }
         }
         
@@ -2135,6 +2097,7 @@ static void load_all_config_settings()
 
     std::string local_save_folder{};
     if (parse_local_save(local_save_folder) && local_save_folder.size()) {
+        game_vr_settings = false;
         CSimpleIniA local_ini{};
         local_ini.SetUnicode();
 
@@ -2327,6 +2290,51 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
     PRINT_DEBUG("end *********");
     reset_LastError();
     return appid;
+}
+
+bool save_vr_overlay_settings(Local_Storage *storage, const VROverlayConfig &cfg)
+{
+    const auto path = std::filesystem::u8path((game_vr_settings
+        ? Local_Storage::get_game_settings_path() : storage->get_global_settings_path()) + config_ini_overlay);
+    CSimpleIniA file{};
+    file.SetUnicode();
+    file.SetSpaces(false);
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input || file.LoadData(input) != SI_OK || input.bad()) return false;
+    } else if (ec || game_vr_settings) {
+        return false;
+    }
+    constexpr auto section = "overlay::vr";
+    file.SetValue(section, "vr_anchor", vr_anchor_name(cfg.anchor));
+    file.SetDoubleValue(section, "vr_width_m", cfg.width_m);
+    file.SetDoubleValue(section, "vr_offset_x", cfg.offset_x);
+    file.SetDoubleValue(section, "vr_offset_y", cfg.offset_y);
+    file.SetDoubleValue(section, "vr_offset_z", cfg.offset_z);
+    file.SetBoolValue(section, "vr_face_user", cfg.face_user);
+    file.SetDoubleValue(section, "vr_tilt_deg", cfg.tilt_deg);
+    file.SetDoubleValue(section, "vr_duration_sec", cfg.duration_sec);
+    file.SetBoolValue(section, "vr_suppress_desktop_achievements", cfg.suppress_desktop_achievements);
+    file.SetBoolValue(section, "vr_fallback_to_head", cfg.fallback_to_head);
+    file.SetBoolValue(section, "vr_flip_y", cfg.flip_image_y);
+
+    std::string data;
+    if (file.Save(data, false) != SI_OK) return false;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return false;
+    auto temp = path;
+    temp += ".vr.tmp";
+    std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+    if (!output) return false;
+    output.write(data.data(), data.size());
+    output.close();
+    if (output) std::filesystem::rename(temp, path, ec);
+    if (!output || ec) {
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    return true;
 }
 
 void save_global_settings(class Local_Storage *local_storage, const char *name, const char *language)

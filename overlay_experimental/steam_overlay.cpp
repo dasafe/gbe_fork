@@ -357,6 +357,18 @@ bool Steam_Overlay::renderer_hook_proc()
 }
 
 // note: make sure to load all relevant strings before creating the font(s), otherwise some glyphs ranges will be missing
+static ImFont *add_achievement_font(ImFontAtlas &atlas, ImFontConfig config, float size,
+                                    const std::string &custom, const std::string &general)
+{
+    config.SizePixels = size;
+    config.MergeMode = false;
+    const auto &path = custom.empty() ? general : custom;
+    ImFont *primary = path.empty() ? nullptr : atlas.AddFontFromFileTTF(path.c_str(), size, &config);
+    config.MergeMode = primary != nullptr;
+    auto *fallback = atlas.AddFontFromMemoryCompressedTTF(unifont_compressed_data, unifont_compressed_size, size, &config);
+    return primary ? primary : fallback;
+}
+
 void Steam_Overlay::create_fonts()
 {
     PRINT_DEBUG_ENTRY();
@@ -478,21 +490,7 @@ void Steam_Overlay::create_fonts()
     font_cfg.GlyphRanges = ranges.Data;
 
     auto add_overlay_font = [this](float size, const std::string &custom_font = "") {
-        font_cfg.SizePixels = size;
-        font_cfg.MergeMode = false;
-
-        const std::string &font_path = custom_font.empty() ? settings->overlay_appearance.font_override : custom_font;
-        ImFont *font = nullptr;
-        if (font_path.size()) {
-            font = fonts_atlas.AddFontFromFileTTF(font_path.c_str(), size, &font_cfg);
-            if (font) {
-                font_cfg.MergeMode = true; // merge next font into the custom font
-            }
-        }
-
-        // note: base85 compressed arrays caused a compiler heap allocation error, regular compression is more guaranteed
-        ImFont *fallback_font = fonts_atlas.AddFontFromMemoryCompressedTTF(unifont_compressed_data, unifont_compressed_size, size, &font_cfg);
-        return font ? font : fallback_font;
+        return add_achievement_font(fonts_atlas, font_cfg, size, custom_font, settings->overlay_appearance.font_override);
     };
 
     font_notif = font_default = add_overlay_font(font_size);
@@ -666,18 +664,23 @@ void Steam_Overlay::parse_controller_toggle()
     }
 
     controller_toggle.Configure(enabled, button);
+    if (enabled && !controller_toggle.Enabled()) {
+        PRINT_DEBUG("Controller toggle unavailable for button '%s'", value.c_str());
+    }
 }
 
 // only respond while the game window is focused, otherwise a controller press
 // in another application would toggle our overlay
 void Steam_Overlay::poll_controller_toggle()
 {
+    if (!controller_toggle.Enabled()) return;
 #ifdef __WINDOWS__
     const HWND fg = GetForegroundWindow();
-    if (fg != nullptr) {
-        DWORD fg_pid = 0;
-        GetWindowThreadProcessId(fg, &fg_pid);
-        if (fg_pid != GetCurrentProcessId()) return;
+    DWORD fg_pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+    if (!fg || fg_pid != GetCurrentProcessId()) {
+        controller_toggle.Reset();
+        return;
     }
 #endif
 
@@ -907,6 +910,9 @@ void Steam_Overlay::show_test_achievement()
         try_load_ach_icon(rand_ach, achieved, settings->paginated_achievements_icons == 0);
         ach.icon = rand_ach.icon;
         ach.icon_gray = rand_ach.icon_gray;
+        ach.name = rand_ach.name;
+        ach.icon_handle = rand_ach.icon_handle;
+        ach.icon_gray_handle = rand_ach.icon_gray_handle;
     }
 
     // randomly add progress
@@ -922,11 +928,6 @@ void Steam_Overlay::show_test_achievement()
     }
 
     post_achievement_notification(ach, for_progress);
-    // NOTE: no extra VR queue here: post_achievement_notification() already
-    // routes HMD-exclusive when VR is active (with the random icon above),
-    // otherwise desktop. The dashboard Toast Setup "Test toast" button calls
-    // VROverlayBridge::ShowTestToast() directly for placement previews.
-    // sound is now played when notification is actually shown (delayed with queue)
 }
 
 void Steam_Overlay::build_friend_context_menu(Friend const& frd, friend_window_state& state)
@@ -1750,130 +1751,131 @@ void Steam_Overlay::post_achievement_notification(Overlay_Achievement &ach, bool
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(overlay_mutex);
     if (!Ready()) return;
-    vr_dashboard_list_dirty = true; // achievement state changed -> refresh VR tab
+    achievement_queue.push_back({ach, for_progress});
+}
 
-    // VR path: HMD-exclusive toasts (no desktop mirror) when a VR session is
-    // active and suppression is enabled. Sound still plays via SteamVR mirroring.
-    // HMD detection is lazy/dynamic (no static OpenVR link).
-    if (IsVRActive() && vr_bridge && vr_bridge->ShouldSuppressDesktopToast()) {
-        VRAchToast toast{};
-        toast.name = ach.name;
-        toast.title = ach.title;
-        toast.description = ach.description;
-        toast.progress = ach.progress;
-        toast.max_progress = ach.max_progress;
-        toast.achieved = ach.achieved;
-        toast.for_progress = for_progress;
-        toast.unlock_time = ach.unlock_time;
-        toast.rare = ach.unlock_percentage >= 0.0f && ach.unlock_percentage <= 10.0f;
-        // Copy icon RGBA for the HMD toast PNG (GPU resource stays on desktop path).
-        {
-            int handle = toast.achieved ? ach.icon_handle : ach.icon_gray_handle;
-            Image_Data *img = settings->get_image(handle);
-            if (img && !img->data.empty() && img->width > 0 && img->width == img->height &&
-                img->data.size() == (size_t)img->width * img->height * 4) {
-                toast.icon_rgba = img->data;
-                toast.icon_size = img->width;
-            }
+VRToastImageRequest Steam_Overlay::prepare_vr_achievement(ScheduledAchievement &item)
+{
+    auto &ach = item.ach;
+    VRToastImageRequest request{};
+    request.name = ach.name;
+    request.title = ach.title;
+    request.description = ach.description;
+    request.progress = ach.progress;
+    request.max_progress = ach.max_progress;
+    request.achieved = ach.achieved;
+    request.for_progress = item.for_progress;
+    request.rare = !item.for_progress && ach.unlock_percentage >= 0.0f && ach.unlock_percentage <= 10.0f;
+    request.flip_y = settings->vr_overlay_config.flip_image_y;
+    const auto &style = settings->overlay_appearance;
+    request.background[0] = style.notification_r;
+    request.background[1] = style.notification_g;
+    request.background[2] = style.notification_b;
+    request.background[3] = style.notification_a;
+    request.rounding = style.notification_rounding;
+    request.animation_ms = style.notification_animation;
+    using Position = Overlay_Appearance::NotificationPosition;
+    switch (style.ach_earned_pos) {
+        case Position::top_left:
+        case Position::bot_left: request.slide_x = -1; break;
+        case Position::top_center: request.slide_x = 0; request.slide_y = 1; break;
+        case Position::bot_center: request.slide_x = 0; request.slide_y = -1; break;
+        default: break;
+    }
+    // Load the CPU image independently of desktop GPU pagination.
+    if (!ach.name.empty() && settings->paginated_achievements_icons >= 0) {
+        int &handle = ach.achieved ? ach.icon_handle : ach.icon_gray_handle;
+        if (handle == Settings::UNLOADED_IMAGE_HANDLE) {
+            handle = get_steam_client()->steam_user_stats->get_achievement_icon_handle(ach.name, ach.achieved, true);
         }
-        vr_bridge->QueueToast(toast);
-        // Sound stays on: audible in HMD via SteamVR audio mirroring.
-        notify_sound_user_achievement();
-        PRINT_DEBUG("Achievement routed to VR HMD: '%s'", ach.name.c_str());
-        return;
+        const auto *img = settings->get_image(handle);
+        if (img && img->width > 0 && img->width == img->height &&
+            img->data.size() == size_t(img->width) * img->height * 4) {
+            request.icon_rgba = img->data;
+            request.icon_size = img->width;
+        }
     }
-// Get current time
-    auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
-
-    // Calculate scheduled show time based on rate limiting
-    std::chrono::milliseconds scheduled_show_time;
-    int delay_ms = settings->achievement_notification_delay_ms;
-
-    PRINT_DEBUG("Achievement delay: %d ms", delay_ms);
-
-    if (delay_ms <= 0) {
-        // No delay - show immediately
-        scheduled_show_time = now;
-    } else {
-        // Apply rate limiting: earliest show time is last_scheduled_show_time + delay
-        scheduled_show_time = std::max(now, last_scheduled_show_time + std::chrono::milliseconds(delay_ms));
-    }
-
-    // Create scheduled achievement entry
-    ScheduledAchievement scheduled_ach;
-    scheduled_ach.ach = ach;
-    scheduled_ach.for_progress = for_progress;
-    scheduled_ach.trigger_time = now;
-    scheduled_ach.scheduled_show_time = scheduled_show_time;
-
-    // Add to queue
-    achievement_queue.push_back(scheduled_ach);
-
-    // Update last scheduled show time for next item
-    last_scheduled_show_time = scheduled_show_time;
-
-    PRINT_DEBUG("Achievement queued: '%s', scheduled for %lld ms, delay=%d ms", 
-                ach.name.c_str(), (long long)scheduled_show_time.count(), delay_ms);
+    return request;
 }
 
 void Steam_Overlay::process_achievement_queue()
 {
-    std::lock_guard<std::recursive_mutex> lock(overlay_mutex);
-    if (!Ready()) return;
-    if (achievement_queue.empty()) return;
-
-    // Get current time
-    auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
-
-    // Process all ready achievements
-    while (!achievement_queue.empty()) {
-        auto& scheduled_ach = achievement_queue.front();
-
-        // Check if it's time to show this notification
-        PRINT_DEBUG("Queue check: scheduled=%lld, now=%lld, diff=%lld",
-                    (long long)scheduled_ach.scheduled_show_time.count(),
-                    (long long)now.count(),
-                    (long long)(now - scheduled_ach.scheduled_show_time).count());
-        if (scheduled_ach.scheduled_show_time <= now) {
-            // Show the notification
-            bool achieved = !scheduled_ach.for_progress;
-            // force upload to GPU if the pagination is request-based
-            try_load_ach_icon(scheduled_ach.ach, achieved, settings->paginated_achievements_icons == 0);
-
-            submit_notification(
-                scheduled_ach.for_progress ? notification_type::achievement_progress : notification_type::achievement,
-                scheduled_ach.ach.title + "\n" + scheduled_ach.ach.description,
-                {},
-                &scheduled_ach.ach
-            );
-
-            // Play sound when notification is actually shown (delayed with queue)
-            notify_sound_user_achievement();
-
-            PRINT_DEBUG("Achievement shown: '%s' at %lld ms", 
-                        scheduled_ach.ach.name.c_str(), (long long)now.count());
-
-            // Remove from queue
-            achievement_queue.pop_front();
-        } else {
-            // This achievement is not ready yet, and queue is ordered by scheduled time,
-            // so no more achievements will be ready either
-            break;
+    // One schedule for both outputs. A failed native upload always keeps
+    // desktop delivery, and the sound follows actual presentation.
+    while (!achievement_queue.empty() && std::chrono::steady_clock::now() >= next_achievement) {
+        if (vr_bridge && vr_bridge->Busy()) break;
+        auto &item = achievement_queue.front();
+        bool delivered = false;
+        if (vr_bridge && vr_bridge->WantsToast()) {
+            // Callbacks enter with global_mutex held. Avoid lock inversion
+            // when requesting an icon from the render thread.
+            std::unique_lock lock(global_mutex, std::try_to_lock);
+            if (!lock) break;
+            auto request = prepare_vr_achievement(item);
+            lock.unlock();
+            delivered = vr_bridge->ShowAchievement(request, settings->overlay_appearance.notification_duration_achievement);
         }
+        if (!delivered || !settings->vr_overlay_config.suppress_desktop_achievements) {
+            try_load_ach_icon(item.ach, !item.for_progress, settings->paginated_achievements_icons == 0);
+            submit_notification(item.for_progress ? notification_type::achievement_progress : notification_type::achievement,
+                                item.ach.title + "\n" + item.ach.description, {}, &item.ach);
+        }
+        notify_sound_user_achievement();
+        achievement_queue.pop_front();
+        next_achievement = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(settings->achievement_notification_delay_ms);
     }
-
 }
 
-bool Steam_Overlay::IsVRActive()
+// Build only the glyphs required by this game and its translations. This
+// private atlas is discarded after copying masks, so renderer resets and
+// ClearTexData on the desktop atlas cannot invalidate VR text.
+static void bake_vr_font(VRFont &output, ImFontConfig config, const std::string &path)
 {
-    if (!settings || !settings->vr_overlay_config.enable_vr_overlay) return false;
-    if (!vr_bridge) return false;
-    return vr_bridge->IsActive();
+    ImFontAtlas atlas;
+#if IMGUI_VERSION_NUM >= 19200
+    // Select the format before adding any fonts. Switching it during
+    // Build() invalidates the atlas builder in ImGui 1.92.0.
+    atlas.TexDesiredFormat = ImTextureFormat_Alpha8;
+#endif
+    auto *font = add_achievement_font(atlas, config, 16.0f, path, {});
+    if (!font) return;
+    unsigned char *pixels = nullptr;
+    int width = 0, height = 0;
+    atlas.GetTexDataAsAlpha8(&pixels, &width, &height);
+    if (!pixels) return;
+#if IMGUI_VERSION_NUM >= 19200
+    auto *baked = font->GetFontBaked(16.0f);
+#else
+    auto *baked = font;
+#endif
+    if (!baked) return;
+    for (const auto &g : baked->Glyphs) {
+        const int x = int(g.U0 * width + 0.5f);
+        const int y = int(g.V0 * height + 0.5f);
+        VRGlyph glyph{};
+        glyph.width = int(g.U1 * width + 0.5f) - x;
+        glyph.height = int(g.V1 * height + 0.5f) - y;
+        glyph.advance = int(g.AdvanceX + 0.5f);
+        glyph.top = int(g.Y0);
+        glyph.left = int(g.X0);
+        if (x < 0 || y < 0 || x + glyph.width > width || y + glyph.height > height ||
+            glyph.width < 0 || glyph.height < 0 || glyph.advance <= 0) continue;
+        for (int row = 0; row < glyph.height; ++row) {
+            auto *start = pixels + (y + row) * width + x;
+            glyph.alpha.insert(glyph.alpha.end(), start, start + glyph.width);
+        }
+        output.emplace(static_cast<uint32_t>(g.Codepoint), std::move(glyph));
+    }
 }
 
-void Steam_Overlay::process_vr_queue()
+void Steam_Overlay::load_vr_font()
 {
-    if (vr_bridge) vr_bridge->ProcessQueue();
+    const auto &style = settings->overlay_appearance;
+    const auto &title = style.font_override_ach_title.empty() ? style.font_override : style.font_override_ach_title;
+    const auto &desc = style.font_override_ach_desc.empty() ? style.font_override : style.font_override_ach_desc;
+    bake_vr_font(vr_bridge->font, font_cfg, title);
+    if (desc != title) bake_vr_font(vr_bridge->description_font, font_cfg, desc);
 }
 
 // Feed the VR dashboard tab: same ordering as the flat achievements window
@@ -1965,20 +1967,18 @@ void Steam_Overlay::overlay_render_proc()
 
     if (!Ready()) return;
 
-    // Process achievement queue to show scheduled notifications
+    if (vr_bridge) {
+        vr_bridge->Tick();
+        if (vr_bridge->WantsToast() && !vr_font_loaded) {
+            load_vr_font();
+            vr_font_loaded = true;
+        }
+        if (vr_bridge->HasDashboard() && vr_dashboard_list_dirty) {
+            push_vr_dashboard_list();
+            vr_dashboard_list_dirty = false;
+        }
+    }
     process_achievement_queue();
-    // Parallel VR queue (HMD toasts + dashboard history). No-op when VR inactive.
-    process_vr_queue();
-    // Push the full achievements list to the VR dashboard tab when it changed.
-    if (vr_bridge && vr_dashboard_list_dirty) {
-        push_vr_dashboard_list();
-        vr_dashboard_list_dirty = false;
-    }
-    // Dashboard Toast Setup "Save" button persists the ini.
-    if (vr_bridge && vr_bridge->ConsumeSaveRequest()) {
-        save_settings = true;
-        vr_dashboard_list_dirty = true; // tab shows any saved-state change
-    }
 
     // Check for pending game update notification
     if (settings->pending_update_available) {
@@ -2425,7 +2425,7 @@ void Steam_Overlay::render_main_window()
                             it->type == static_cast<uint8>(notification_type::achievement_progress)) {
                             size_t pos = display_msg.find('\n');
                             if (pos != std::string::npos) {
-                                display_msg.replace(pos, 1, " — ");
+                                display_msg.replace(pos, 1, " â€” ");
                             }
                         }
 
@@ -2820,9 +2820,8 @@ void Steam_Overlay::SetupOverlay()
 
     bool not_called_yet = false;
     if (setup_overlay_called.compare_exchange_weak(not_called_yet, true)) {
-        if (!vr_bridge) {
-            vr_bridge = std::make_unique<VROverlayBridge>(settings);
-            vr_bridge->Setup();
+        if (!vr_bridge && settings->vr_overlay_config.enable_vr_overlay) {
+            vr_bridge = std::make_unique<VROverlayBridge>(settings->vr_overlay_config);
         }
         if (settings->overlay_hook_delay_sec > 0) {
             PRINT_DEBUG("waiting %i seconds", settings->overlay_hook_delay_sec);
@@ -2848,10 +2847,10 @@ void Steam_Overlay::UnSetupOverlay()
     if (setup_overlay_called.compare_exchange_weak(already_called, false)) {
         is_ready = false;
 
-        if (vr_bridge) {
-            vr_bridge->Shutdown();
-            vr_bridge.reset();
-        }
+        vr_bridge.reset();
+        vr_font_loaded = false;
+        achievement_queue.clear();
+        next_achievement = {};
 
         renderer_hook_init_thread.kill();
         renderer_detector_delay_thread.kill();
@@ -3087,7 +3086,7 @@ void Steam_Overlay::AddAchievementNotification(const std::string &ach_name, nloh
     PRINT_DEBUG("'%s' %i", ach_name.c_str(), (int)for_progress);
     std::lock_guard<std::recursive_mutex> lock(overlay_mutex);
 
-    // Phase 1: Update achievement data regardless of Ready() state.
+    // Update achievement data regardless of Ready() state.
     // This keeps the achievement list accurate even if the overlay isn't
     // fully initialized yet (e.g., during the startup window before late_init_imgui).
     for (auto &a : achievements) {
@@ -3102,7 +3101,8 @@ void Steam_Overlay::AddAchievementNotification(const std::string &ach_name, nloh
                 a.max_progress = ach.value("max_progress", static_cast<uint32>(0));
             } catch(...) {}
 
-            // Phase 2: Only show notification if overlay is ready
+            vr_dashboard_list_dirty = true;
+            // Notification settings do not affect the dashboard list.
             if (!Ready()) return;
 
             if (a.achieved && !for_progress) { // here we don't show the progress indications
@@ -3316,16 +3316,20 @@ void Steam_Overlay::steam_run_callback()
     // * the overlay proc might be active and holding the overlay mutex
     // * this steam callback will be blocked, but it has the global mutex locked
     // * the overlay proc tries to lock the global mutex, but since we have it, it will be blocked forever
-    if (overlay_mutex.try_lock()) {
+    if (std::unique_lock lock(overlay_mutex, std::try_to_lock); lock) {
         if (Ready()) {
             // ==============================================================
             // call steam callbacks that has to change the overlay state here
             // ==============================================================
 
+            if (vr_bridge) {
+                if (auto config = vr_bridge->ConsumeSaveRequest()) {
+                    vr_bridge->SaveResult(save_vr_overlay_settings(local_storage, *config));
+                }
+            }
             steam_run_callback_friends_actions();
         }
 
-        overlay_mutex.unlock();
     }
 }
 
@@ -3472,7 +3476,7 @@ void Steam_Overlay::refresh_screenshots_list()
 // -- Preview popup state cleanup --
 // Releases the preview's GPU texture and resets all state flags. Callers are responsible
 // for calling ImGui::CloseCurrentPopup() (or doing so in the same scope) if the popup is
-// currently open — this helper only tears down the C++ state.
+// currently open â€” this helper only tears down the C++ state.
 void Steam_Overlay::clear_preview_state()
 {
     preview_screenshot_path.clear();
@@ -3554,7 +3558,7 @@ void Steam_Overlay::render_gallery_window()
             }
         }
 
-        // Thumbnail grid — use a fixed-column-count table so items don't
+        // Thumbnail grid â€” use a fixed-column-count table so items don't
         // slide around when the window is resized.  Each column is sized
         // to exactly one thumbnail + checkbox + small gap.
         if (!screenshot_items.empty()) {
@@ -3699,12 +3703,12 @@ void Steam_Overlay::render_gallery_window()
             bool preview_modal_open = true;
             if (ImGui::BeginPopupModal(translationScreenshotPreview[current_language], &preview_modal_open, preview_flags)) {
                 // Navigate to a different screenshot
-                // (path changed via Prev/Next → unload current texture so it reloads next frame)
+                // (path changed via Prev/Next â†’ unload current texture so it reloads next frame)
                 if (preview_texture && preview_index >= 0 && preview_index < (int)screenshot_items.size() &&
                     screenshot_items[preview_index].full_path != preview_screenshot_path)
                 {
                     preview_screenshot_path = screenshot_items[preview_index].full_path;
-                    // Reset crop state — old selection no longer applies to new image
+                    // Reset crop state â€” old selection no longer applies to new image
                     preview_crop_mode = false;
                     preview_crop_rect = ImVec4(0, 0, 0, 0);
                     preview_crop_rect_prev = ImVec4(0, 0, 0, 0);
@@ -3720,7 +3724,7 @@ void Steam_Overlay::render_gallery_window()
                     preview_pixels_h = 0;
                 }
 
-                // Load full-resolution preview texture (not downscaled — scaling is done
+                // Load full-resolution preview texture (not downscaled â€” scaling is done
                 // at render time so the image fills the user-resizable window)
                 if (preview_texture == nullptr) {
                     preview_texture = _renderer ? _renderer->CreateResource() : nullptr;
@@ -3759,7 +3763,7 @@ void Steam_Overlay::render_gallery_window()
                     // Confirm action creates a new pin with preview_crop_rect.
                     // Cancel exits crop mode and restores the previous rect.
                     if (preview_crop_mode) {
-                        // (0,0,0,0) = no selection — user will click-and-drag.
+                        // (0,0,0,0) = no selection â€” user will click-and-drag.
                         // Non-zero degenerate rect: clamp to bounds as safety net.
                         if (preview_crop_rect.z <= preview_crop_rect.x
                             || preview_crop_rect.w <= preview_crop_rect.y) {
@@ -3770,7 +3774,7 @@ void Steam_Overlay::render_gallery_window()
                                 preview_crop_rect.z = std::max(preview_crop_rect.x, std::min((float)preview_pixels_w, preview_crop_rect.z));
                                 preview_crop_rect.w = std::max(preview_crop_rect.y, std::min((float)preview_pixels_h, preview_crop_rect.w));
                             }
-                            // Zero rect (0,0,0,0) left as-is — means "no selection"
+                            // Zero rect (0,0,0,0) left as-is â€” means "no selection"
                         }
                         CropAction act = render_crop_editor(preview_crop_rect,
                             preview_crop_drag,
@@ -3818,7 +3822,7 @@ void Steam_Overlay::render_gallery_window()
                     } else {
                         ImGui::Separator();
 
-                        // Screenshot date — only shown when texture is loaded (avoids flash on navigation)
+                        // Screenshot date â€” only shown when texture is loaded (avoids flash on navigation)
                         if (!screenshot_items.empty() && preview_index >= 0 && preview_index < (int)screenshot_items.size()) {
                             auto& src_item = screenshot_items[preview_index];
                             if (src_item.mtime > 0) {
@@ -3842,7 +3846,7 @@ void Steam_Overlay::render_gallery_window()
                         // Button bar: < Prev | Pin  Crop  Delete | Next >
                         ImGui::BeginGroup();
 
-                        // Prev — always visible, wraps to last
+                        // Prev â€” always visible, wraps to last
                         if (ImGui::Button(translationPrev[current_language])) {
                             if (preview_index <= 0)
                                 preview_index = (int)screenshot_items.size() - 1;
@@ -3861,7 +3865,7 @@ void Steam_Overlay::render_gallery_window()
 
                             // Repurpose the already-loaded preview pixels to avoid a second stbi_load
                             if (preview_pixels_w > 0 && preview_pixels_h > 0) {
-                                pin.pixels = preview_pixels; // copies — small enough for a single frame
+                                pin.pixels = preview_pixels; // copies â€” small enough for a single frame
                                 pin.pixels_w = preview_pixels_w;
                                 pin.pixels_h = preview_pixels_h;
                             } else {
@@ -3892,7 +3896,7 @@ void Steam_Overlay::render_gallery_window()
                             pin.focus_requested = true;
                             pinned_screenshots.push_back(std::move(pin));
 
-                            // Leave preview open — pin is immediately visible in its own window
+                            // Leave preview open â€” pin is immediately visible in its own window
                         }
                         ImGui::SameLine();
 
@@ -3910,7 +3914,7 @@ void Steam_Overlay::render_gallery_window()
                         ImGui::Text("|");
                         ImGui::SameLine();
 
-                        // Next — always visible, wraps to first
+                        // Next â€” always visible, wraps to first
                         if (ImGui::Button(translationNext[current_language])) {
                             if (preview_index >= (int)screenshot_items.size() - 1)
                                 preview_index = 0;
@@ -3991,7 +3995,7 @@ void Steam_Overlay::render_gallery_window()
                     clear_preview_state();
                 }
             }
-            // X button on modal title bar → ImGui sets preview_modal_open to false
+            // X button on modal title bar â†’ ImGui sets preview_modal_open to false
             if (!preview_modal_open && preview_open_active) {
                 clear_preview_state();
             }
@@ -4245,7 +4249,7 @@ Steam_Overlay::CropAction Steam_Overlay::render_crop_editor(
             IM_COL32(0, 0, 0, 255), 0.0f, 0, 1.0f);
     }
 
-    // 4) Toolbar (Confirm/Cancel) — rendered directly in the parent window
+    // 4) Toolbar (Confirm/Cancel) â€” rendered directly in the parent window
     //    (no separate child window) to avoid input-routing issues where
     //    clicks on the image get intercepted by the parent window's title
     //    bar or the toolbar steals focus.  The background is drawn first
@@ -4286,7 +4290,7 @@ Steam_Overlay::CropAction Steam_Overlay::render_crop_editor(
     ImVec2 toolbar_min = tb_tl;
     ImVec2 toolbar_max = tb_br;
 
-    // 5) Mouse input — skip clicks that fall inside the toolbar so the
+    // 5) Mouse input â€” skip clicks that fall inside the toolbar so the
     //    Confirm/Cancel buttons aren't treated as crop drags.
     ImVec2 mouse = ImGui::GetMousePos();
     bool mouse_in_toolbar = mouse.x >= toolbar_min.x && mouse.x <= toolbar_max.x
@@ -4419,7 +4423,7 @@ void Steam_Overlay::render_pinned_screenshot()
 
     ImGui::PushFont(font_default);
 
-    // Track overlay state transitions once — applies to all pin windows.
+    // Track overlay state transitions once â€” applies to all pin windows.
     static bool prev_overlay_state = false;
     bool overlay_opened = show_overlay && !prev_overlay_state;
     bool overlay_closed = !show_overlay && prev_overlay_state;
@@ -4429,7 +4433,7 @@ void Steam_Overlay::render_pinned_screenshot()
     const float pad_x = 2.0f * ImGui::GetStyle().WindowPadding.x;
     const float pad_y = 2.0f * ImGui::GetStyle().WindowPadding.y;
     const float title_bar_h = show_overlay ? ImGui::GetFrameHeight() : 0;
-    // Controls (separator + opacity slider) — accurately measured so no gap shows
+    // Controls (separator + opacity slider) â€” accurately measured so no gap shows
     const float controls_h = ImGui::GetFrameHeightWithSpacing()        // slider + its trailing spacing
         + ImGui::GetStyle().ItemSpacing.y;                              // spacing above separator
 
@@ -4499,7 +4503,7 @@ void Steam_Overlay::render_pinned_screenshot()
 
             // Hysteresis: only change window size when the difference is
             // meaningful (>0.5px).  The snap+rendering feedback loop
-            // (SetNextWindowSize → outer → avail → image_disp → new_size)
+            // (SetNextWindowSize â†’ outer â†’ avail â†’ image_disp â†’ new_size)
             // can accumulate sub-pixel float error frame by frame,
             // causing continuous visible shrinking/growing.  Skipping
             // SetNextWindowSize when the change is negligible locks the
@@ -4541,13 +4545,13 @@ void Steam_Overlay::render_pinned_screenshot()
             if (pin.crop_rect.z <= pin.crop_rect.x || pin.crop_rect.w <= pin.crop_rect.y) {
                 if (pin.crop_rect.x != 0 || pin.crop_rect.y != 0 ||
                     pin.crop_rect.z != 0 || pin.crop_rect.w != 0) {
-                    // Non-zero degenerate rect — clamp to bounds
+                    // Non-zero degenerate rect â€” clamp to bounds
                     pin.crop_rect.x = std::max(0.0f, std::min((float)pin.pixels_w,  pin.crop_rect.x));
                     pin.crop_rect.y = std::max(0.0f, std::min((float)pin.pixels_h,  pin.crop_rect.y));
                     pin.crop_rect.z = std::max(pin.crop_rect.x, std::min((float)pin.pixels_w,  pin.crop_rect.z));
                     pin.crop_rect.w = std::max(pin.crop_rect.y, std::min((float)pin.pixels_h,  pin.crop_rect.w));
                 }
-                // Zero rect (0,0,0,0) is left as-is — means "no crop"
+                // Zero rect (0,0,0,0) is left as-is â€” means "no crop"
             }
 
             // In crop_mode we render the FULL image so the user can see the source

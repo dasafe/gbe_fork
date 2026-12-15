@@ -3,7 +3,7 @@
 
 #include <chrono>
 #include <cstdint>
-#include <deque>
+#include "frame_average.h"
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -16,17 +16,8 @@ class Steam_Overlay_Stats {
 private:
     class Settings* settings{};
     
-    // ms-based sliding average, ns precision, monotonic clock.
-    // fps_averaging_window = time window in milliseconds (default 500).
-    // FPS = 1000 / avg(frametime), like MangoHud fps_sampling_period /
-    // CapFrameX PresentMon MsBetweenPresents.
-    std::chrono::steady_clock::time_point last_frame_timepoint =
-        std::chrono::steady_clock::now();
-    std::deque<uint64_t> recent_deltas_ns{};
-    uint64_t running_sum_ns = 0; // sum of recent_deltas_ns
-    double active_frametime_ms = 0; // final averaged frametime
-    double active_fps = 0; // final averaged FPS (= 1000 / frametime)
-
+    FrameAverage frame_average{};
+    std::optional<std::chrono::steady_clock::time_point> last_frame_timepoint;
 
     std::chrono::steady_clock::time_point initial_time =
         std::chrono::steady_clock::now();

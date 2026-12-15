@@ -22,6 +22,7 @@
 
 //returns game appid
 uint32 create_localstorage_settings(Settings **settings_client_out, Settings **settings_server_out, Local_Storage **local_storage_out);
+bool save_vr_overlay_settings(class Local_Storage *storage, const VROverlayConfig &cfg);
 void save_global_settings(class Local_Storage *local_storage, const char *name, const char *language);
 
 bool save_branches_json(const std::vector<Branch_Info> &branches, class Local_Storage *local_storage);

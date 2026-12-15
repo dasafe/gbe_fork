@@ -1,354 +1,172 @@
 #ifdef EMU_OVERLAY
 
 #include "overlay/vr_overlay.h"
-#include "overlay/vr_toast_image.h"
-#include "dll/dll.h" // PRINT_DEBUG
-#include <cstdlib>
+#include "json/json.hpp"
+#include <algorithm>
 #include <cmath>
-#include <fstream>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <thread>
+#include <utility>
 
-#ifdef __WINDOWS__
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
+using namespace std::chrono_literals;
 
-// ---------------------------------------------------------------------------
-// VROverlayConfig helpers
-// ---------------------------------------------------------------------------
+// Companion files are snapshots. Coalesce pending images if compression is
+// slower than the producer, while keeping the last twenty history entries.
+class VRCompanion {
+    using Json = nlohmann::json;
+    struct Toast { VRToastImage image; Json info, history; };
+    std::deque<Json> history;
+    std::optional<Toast> toast;
+    std::optional<VRDashboardImage> dashboard;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool stopping = false;
+    std::thread worker;
 
-VRToastAnchor VROverlayConfig::anchor_from_string(const std::string &s)
-{
-    std::string v = s;
-    for (auto &c : v) c = (char)::tolower((unsigned char)c);
-    if (v == "right_wrist" || v == "right" || v == "r_wrist") return VRToastAnchor::right_wrist;
-    if (v == "head" || v == "hmd" || v == "face") return VRToastAnchor::head;
-    if (v == "chest" || v == "knee-chest" || v == "knee_chest" || v == "body") return VRToastAnchor::chest;
-    if (v == "dashboard_only" || v == "dashboard" || v == "disabled" || v == "none") return VRToastAnchor::dashboard_only;
-    return VRToastAnchor::left_wrist;
-}
-
-std::string VROverlayConfig::anchor_to_string(VRToastAnchor a)
-{
-    switch (a) {
-        case VRToastAnchor::right_wrist: return "right_wrist";
-        case VRToastAnchor::head: return "head";
-        case VRToastAnchor::chest: return "chest";
-        case VRToastAnchor::dashboard_only: return "dashboard_only";
-        case VRToastAnchor::left_wrist:
-        default: return "left_wrist";
-    }
-}
-
-// ---------------------------------------------------------------------------
-// VROverlayBridge
-// ---------------------------------------------------------------------------
-
-VROverlayBridge::VROverlayBridge(class Settings *settings)
-    : settings(settings)
-{}
-
-VROverlayBridge::~VROverlayBridge()
-{
-    Shutdown();
-}
-
-void VROverlayBridge::Setup()
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    PRINT_DEBUG_ENTRY();
-    // Lazy probe: don't touch openvr_api until first toast or explicit HMD query.
-    // This keeps flat games at zero cost.
-}
-
-void VROverlayBridge::Shutdown()
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    // Hide + destroy native overlays first (needs the interfaces + module).
-    // Never calls VR_Shutdown: the game owns the VR lifecycle.
-    shutdown_native();
-    // NOTE: real IVROverlay_DestroyOverlay calls land here once native upload
-    // is implemented (Phase 2). For now just drop handles + unload the module.
-    scene_overlay_handle = 0;
-    dashboard_overlay_handle = 0;
-    overlays_created = false;
-    vr_queue.clear();
-
-#ifdef __WINDOWS__
-    if (openvr_module) {
-        FreeLibrary((HMODULE)openvr_module);
-        openvr_module = nullptr;
-    }
-#else
-    if (openvr_module) {
-        dlclose(openvr_module);
-        openvr_module = nullptr;
-    }
-#endif
-    runtime_probed = false;
-    runtime_available = false;
-    hmd_present = false;
-}
-
-static bool env_truthy(const char *name)
-{
-    const char *v = std::getenv(name);
-    if (!v || !*v) return false;
-    return !(v[0] == '0' && v[1] == '\0');
-}
-
-bool VROverlayBridge::probe_runtime()
-{
-    if (runtime_probed) return runtime_available;
-    runtime_probed = true;
-    runtime_available = false;
-    hmd_present = false;
-
-    // Explicit opt-outs first (cheap, no DLL touch).
-    if (std::getenv("GBE_DISABLE_VR") && env_truthy("GBE_DISABLE_VR")) {
-        PRINT_DEBUG("GBE_DISABLE_VR set, VR bridge disabled");
-        return false;
+    template<class Buffer>
+    static bool publish(const std::filesystem::path &path, const Buffer &data)
+    {
+        auto temp = path;
+        temp += ".tmp";
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char *>(data.data()), data.size());
+        out.close();
+        if (!out) return false;
+        std::filesystem::rename(temp, path);
+        return true;
     }
 
-    // Try dynamic load of the real SteamVR client library.
-    // This is the same DLL VR games themselves load; we never link it.
-#ifdef __WINDOWS__
-    const char *candidates[] = { "openvr_api.dll", nullptr };
-    for (int i = 0; candidates[i]; ++i) {
-        HMODULE mod = LoadLibraryA(candidates[i]);
-        if (mod) {
-            openvr_module = (void *)mod;
-            // Minimal presence check: VR_IsHmdPresent exported by openvr_api.
-            FARPROC fn = GetProcAddress(mod, "VR_IsHmdPresent");
-            if (fn) {
-                using fn_t = uint8_t (__cdecl *)(void);
-                // NOTE: real signature is bool VR_IsHmdPresent(); call it.
-                bool present = ((fn_t)fn)() != 0;
-                runtime_available = true;
-                hmd_present = present;
-                PRINT_DEBUG("openvr_api found, HMD present=%i", (int)present);
-            } else {
-                // Library exists but unexpected exports: treat as available,
-                // HMD unknown until compositor init (Phase 2).
-                runtime_available = true;
-                PRINT_DEBUG("openvr_api found, VR_IsHmdPresent export missing");
+    void run()
+    {
+        for (;;) {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&]{ return stopping || toast || dashboard; });
+            if (stopping && !toast && !dashboard) return;
+            auto next = std::exchange(toast, std::nullopt);
+            auto panel = std::exchange(dashboard, std::nullopt);
+            lock.unlock();
+            try {
+                auto dir = std::filesystem::temp_directory_path();
+                std::vector<uint8_t> png;
+                if (next && EncodeVRToastPNG(next->image, png)) {
+                    const auto path = dir / "gbe_vr_achievement_toast.png";
+                    if (publish(path, png)) {
+                        next->info["image"] = path.u8string();
+                        publish(dir / "gbe_vr_achievement_toast.json", next->info.dump());
+                        publish(dir / "gbe_vr_dashboard.json", next->history.dump());
+                    }
+                }
+                if (panel && EncodeVRDashboardPNG(*panel, png))
+                    publish(dir / "gbe_vr_dashboard.png", png);
+            } catch (const std::exception &) {
+                // Companion output is optional. Native delivery is independent.
             }
-            break;
-        }
-    }
-#else
-    const char *candidates[] = { "libopenvr_api.so", "libopenvr_api.so.1", nullptr };
-    for (int i = 0; candidates[i]; ++i) {
-        void *mod = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
-        if (mod) {
-            openvr_module = mod;
-            void *fn = dlsym(mod, "VR_IsHmdPresent");
-            if (fn) {
-                using fn_t = uint8_t (*)(void);
-                bool present = ((fn_t)fn)() != 0;
-                runtime_available = true;
-                hmd_present = present;
-                PRINT_DEBUG("libopenvr_api found, HMD present=%i", (int)present);
-            } else {
-                runtime_available = true;
-                PRINT_DEBUG("libopenvr_api found, VR_IsHmdPresent symbol missing");
-            }
-            break;
-        }
-    }
-#endif
-
-    // Env hints used by SteamVR / OpenXR runtimes when the DLL isn't on PATH
-    // (e.g. Linux flatpak, portable SteamVR). These mark "likely VR session"
-    // so we still route toasts to the companion file + dashboard queue.
-    if (!runtime_available) {
-        if (env_truthy("STEAMVR_RUNNING") || env_truthy("VR_RUNNING") ||
-            std::getenv("XR_RUNTIME_JSON") || std::getenv("STEAM_VR")) {
-            runtime_available = true;
-            PRINT_DEBUG("VR env hint detected, enabling companion-file VR path");
         }
     }
 
-    return runtime_available;
+public:
+    VRCompanion() : worker([this]{ run(); }) {}
+    ~VRCompanion()
+    {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        changed.notify_one();
+        worker.join();
+    }
+    void post(VRToastImage image, const VRToastImageRequest &r, const VROverlayConfig &cfg)
+    {
+        history.push_front({{"title", r.title}, {"description", r.description}, {"achieved", r.achieved}});
+        if (history.size() > 20) history.pop_back();
+        Toast snapshot{std::move(image),
+            {{"name", r.name}, {"title", r.title}, {"description", r.description}, {"achieved", r.achieved},
+             {"for_progress", r.for_progress}, {"rare", r.rare}, {"progress", r.progress},
+             {"max_progress", r.max_progress}, {"anchor", vr_anchor_name(cfg.anchor)}, {"width_m", cfg.width_m}},
+            {{"history", history}}};
+        std::lock_guard lock(mutex);
+        toast = std::move(snapshot);
+        changed.notify_one();
+    }
+    void post(VRDashboardImage image)
+    {
+        std::lock_guard lock(mutex);
+        dashboard = std::move(image);
+        changed.notify_one();
+    }
+};
+
+VROverlayBridge::VROverlayBridge(VROverlayConfig &config) : cfg(config) {}
+VROverlayBridge::~VROverlayBridge() { close_native(); }
+
+bool VROverlayBridge::valid() const
+{
+    return overlay && token && runtime.token() == token;
 }
 
-bool VROverlayBridge::IsHmdPresent()
+void VROverlayBridge::close_native()
 {
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    if (!probe_runtime()) return false;
-    // If the runtime DLL answered, trust it. Otherwise fall back to env hint
-    // (HMD assumed present when a VR session env is set).
-    return hmd_present || runtime_available;
+    // Do not call even DestroyOverlay through an expired vtable.
+    if (scene && valid()) overlay->DestroyOverlay(scene);
+    if (dash && valid()) overlay->DestroyOverlay(dash);
+    scene = dash = thumbnail = token = 0;
+    overlay = nullptr;
+    system = nullptr;
+    visible = Scene::hidden;
+    setup = tab_uploaded = false;
+    drag = VRDashWidget::none;
+    hits.clear();
+    tab_dirty = true;
+    next_compose = {};
 }
 
-bool VROverlayBridge::ShouldSuppressDesktopToast() const
+void VROverlayBridge::probe()
 {
-    if (!settings) return false;
-    return settings->vr_overlay_config.suppress_desktop_achievements;
-}
-
-bool VROverlayBridge::IsActive()
-{
-    if (!settings) return false;
-    if (!settings->vr_overlay_config.enable_vr_overlay) return false;
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    if (!probe_runtime()) return false;
-    // Active = runtime seen. HMD strictness lives in Phase 2 compositor check;
-    // for Phase 1 (companion file + dashboard queue) runtime/env hint is enough
-    // to justify suppressing the desktop mirror per user request.
-    return true;
-}
-
-static gbe_vr::VR_GetGenericInterface_Fn native_get_interface_proc(void *module)
-{
-    if (!module) return nullptr;
-#ifdef __WINDOWS__
-    FARPROC p = GetProcAddress((HMODULE)module, "VR_GetGenericInterface");
-    return (gbe_vr::VR_GetGenericInterface_Fn)p;
-#else
-    void *p = dlsym(module, "VR_GetGenericInterface");
-    return (gbe_vr::VR_GetGenericInterface_Fn)p;
-#endif
-}
-
-static gbe_vr::VR_Init_Fn native_init_proc(void *module)
-{
-    if (!module) return nullptr;
-#ifdef __WINDOWS__
-    FARPROC p = GetProcAddress((HMODULE)module, "VR_Init");
-    return (gbe_vr::VR_Init_Fn)p;
-#else
-    void *p = dlsym(module, "VR_Init");
-    return (gbe_vr::VR_Init_Fn)p;
-#endif
-}
-
-bool VROverlayBridge::init_native()
-{
-    // Lock is held by callers (ensure_overlays / show path).
-    if (native_available && native_overlay) return true;
-    native_available = false;
-    native_overlay = nullptr;
-    native_system = nullptr;
-    if (!openvr_module) return false;
-
-    auto get_iface = native_get_interface_proc(openvr_module);
-    if (!get_iface) {
-        PRINT_DEBUG("openvr_api has no VR_GetGenericInterface export");
-        return false;
+    next_probe = Clock::now() + 2s;
+    companion_only = false;
+    if (!runtime.load()) {
+        companion_only = gbe_vr::Runtime::session_hint();
+        return;
     }
-
-    gbe_vr::EVRInitError err = gbe_vr::VRInitError_None;
-    void *ov = get_iface(gbe_vr::k_IVROverlay_Version, &err);
-    if (!ov || err != gbe_vr::VRInitError_None) {
-        // Nobody in this process inited VR yet (e.g. flat game with SteamVR
-        // running): init overlay-mode ourselves so toasts still reach the HMD.
-        auto vr_init = native_init_proc(openvr_module);
-        if (vr_init) {
-            vr_init(&err, gbe_vr::VRApplication_Overlay);
-            if (err == gbe_vr::VRInitError_None)
-                ov = get_iface(gbe_vr::k_IVROverlay_Version, &err);
+    if (!runtime.has_hmd()) {
+        close_native();
+        return;
+    }
+    if (!valid()) {
+        close_native();
+        overlay = static_cast<gbe_vr::IVROverlay_028 *>(runtime.resolve(gbe_vr::k_IVROverlay_Version, true));
+        token = runtime.token();
+        if (!valid()) {
+            companion_only = gbe_vr::Runtime::session_hint();
+            return;
         }
     }
-    if (!ov || err != gbe_vr::VRInitError_None) {
-        PRINT_DEBUG("IVROverlay_028 unavailable (err=%i), companion-file fallback", (int)err);
-        return false;
-    }
-    native_overlay = (gbe_vr::IVROverlay_028 *)ov;
-
-    // IVRSystem is optional: only needed for wrist controller role lookup.
-    // Head/chest anchors use HMD index 0 without it.
-    gbe_vr::EVRInitError serr = gbe_vr::VRInitError_None;
-    void *sys = get_iface(gbe_vr::k_IVRSystem_Version, &serr);
-    if (sys && serr == gbe_vr::VRInitError_None)
-        native_system = (gbe_vr::IVRSystem_026 *)sys;
-
-    // Scene toast overlay (Find first: keys survive across Setup cycles).
-    gbe_vr::VROverlayHandle_t scene = 0;
-    if (native_overlay->FindOverlay("gbe.scene.toast", &scene) != gbe_vr::VROverlayError_None || !scene) {
-        if (native_overlay->CreateOverlay("gbe.scene.toast", "GBE Achievement Toast", &scene) != gbe_vr::VROverlayError_None || !scene) {
-            PRINT_DEBUG("CreateOverlay(scene) failed, companion-file fallback");
-            native_overlay = nullptr;
-            native_system = nullptr;
-            return false;
+    if (!system) system = static_cast<gbe_vr::IVRSystem_026 *>(runtime.resolve(gbe_vr::k_IVRSystem_Version));
+    // Only use and destroy handles we created ourselves.
+    if (!scene && valid()) {
+        gbe_vr::VROverlayHandle_t handle{};
+        if (!overlay->CreateOverlay("gbe.scene.toast", "GBE Achievement Toast", &handle)) {
+            scene = handle;
+            if (valid()) overlay->SetOverlaySortOrder(scene, 10);
         }
     }
-    scene_overlay_handle = (uint64_t)scene;
-    native_overlay->SetOverlaySortOrder(scene, 10);
-    native_overlay->SetOverlayWidthInMeters(scene, settings->vr_overlay_config.width_m);
-
-    // Dashboard tab overlay.
-    gbe_vr::VROverlayHandle_t dash_main = 0, dash_thumb = 0;
-    if (native_overlay->FindOverlay("gbe.achievements", &dash_main) != gbe_vr::VROverlayError_None || !dash_main) {
-        if (native_overlay->CreateDashboardOverlay("gbe.achievements", "GBE Achievements", &dash_main, &dash_thumb) == gbe_vr::VROverlayError_None && dash_main) {
-            dashboard_overlay_handle = (uint64_t)dash_main;
-            dashboard_thumb_handle = (uint64_t)dash_thumb;
-        } else {
-            PRINT_DEBUG("CreateDashboardOverlay failed (non-fatal)");
-        }
-    } else {
-        dashboard_overlay_handle = (uint64_t)dash_main;
-    }
-    if (dashboard_overlay_handle) {
-        // Laser -> mouse events + 1:1 pixel mapping to the 1024x1024 tab.
-        native_overlay->SetOverlayInputMethod(
-            (gbe_vr::VROverlayHandle_t)dashboard_overlay_handle,
-            gbe_vr::VROverlayInputMethod_Mouse);
-        gbe_vr::HmdVector2_t ms{};
-        ms.v[0] = 1024.0f; ms.v[1] = 1024.0f;
-        native_overlay->SetOverlayMouseScale(
-            (gbe_vr::VROverlayHandle_t)dashboard_overlay_handle, &ms);
-    }
-
-    native_available = true;
-    PRINT_DEBUG("native IVROverlay ready (scene=%llu dash=%llu sys=%p)",
-        (unsigned long long)scene_overlay_handle,
-        (unsigned long long)dashboard_overlay_handle, native_system);
-    return true;
-}
-
-void VROverlayBridge::shutdown_native()
-{
-    // Lock is held by Shutdown(). Never calls VR_Shutdown (game owns VR).
-    if (native_overlay) {
-        if (scene_visible && scene_overlay_handle) {
-            native_overlay->HideOverlay((gbe_vr::VROverlayHandle_t)scene_overlay_handle);
-            scene_visible = false;
-        }
-        if (scene_overlay_handle) {
-            native_overlay->DestroyOverlay((gbe_vr::VROverlayHandle_t)scene_overlay_handle);
-            scene_overlay_handle = 0;
-        }
-        if (dashboard_overlay_handle) {
-            native_overlay->DestroyOverlay((gbe_vr::VROverlayHandle_t)dashboard_overlay_handle);
-            dashboard_overlay_handle = 0;
-            dashboard_thumb_handle = 0;
+    if (!dash && valid()) {
+        gbe_vr::VROverlayHandle_t main{}, thumb{};
+        if (!overlay->CreateDashboardOverlay("gbe.achievements", "GBE Achievements", &main, &thumb)) {
+            dash = main;
+            thumbnail = thumb;
+            gbe_vr::HmdVector2_t scale{{float(VRDashboardImage::WIDTH), float(VRDashboardImage::HEIGHT)}};
+            if (valid()) overlay->SetOverlayInputMethod(dash, gbe_vr::VROverlayInputMethod_Mouse);
+            if (valid()) overlay->SetOverlayMouseScale(dash, &scale);
+            tab_dirty = true;
         }
     }
-    native_overlay = nullptr;
-    native_system = nullptr;
-    native_available = false;
-    overlays_created = false;
-}
-
-bool VROverlayBridge::ensure_overlays()
-{
-    if (overlays_created) return true;
-    if (!runtime_available) return false;
-    if (!init_native()) {
-        // Native path unavailable (old SteamVR, no HMD session): the
-        // companion PNG+JSON files still carry the toast to overlay tools.
-        // Mark created to avoid spamming init attempts every toast; a fresh
-        // probe happens on next Setup() cycle.
-        overlays_created = true;
-        return false;
-    }
-    overlays_created = true;
-    // Tab is visible from the start: upload the current achievements list
-    // (possibly the "no data yet" panel) right away.
-    refresh_dashboard_texture();
-    return true;
+    if (!companion && (scene || dash)) companion = std::make_unique<VRCompanion>();
 }
 
 // Build the device-relative transform for the current anchor preset.
@@ -391,581 +209,327 @@ static gbe_vr::HmdMatrix34_t build_anchor_matrix(VRToastAnchor anchor, float ox,
     return m;
 }
 
-float VROverlayBridge::toast_duration_sec() const
+// Work in controller coordinates so SteamVR can still track the wrist.
+// The local +Z normal faces the headset, with headset up projected onto
+// the panel plane to keep text upright independently of controller roll.
+static bool face_headset(gbe_vr::HmdMatrix34_t &panel, const gbe_vr::HmdMatrix34_t &hand,
+                         const gbe_vr::HmdMatrix34_t &head)
 {
-    float d = settings ? settings->vr_overlay_config.duration_sec : -1.0f;
-    if (d > 0.0f) return d;
-    if (settings) return settings->overlay_appearance.notification_duration_achievement / 1000.0f;
-    return 7.0f;
-}
-
-void VROverlayBridge::apply_anchor_transform()
-{
-    if (!native_available || !native_overlay || !scene_overlay_handle) return;
-    auto cfg = settings->vr_overlay_config;
-    auto anchor = (VRToastAnchor)cfg.anchor;
-
-    gbe_vr::TrackedDeviceIndex_t dev = gbe_vr::k_HmdIndex;
-    if ((anchor == VRToastAnchor::left_wrist || anchor == VRToastAnchor::right_wrist) && native_system) {
-        auto role = (anchor == VRToastAnchor::left_wrist)
-            ? gbe_vr::ControllerRole_LeftHand : gbe_vr::ControllerRole_RightHand;
-        gbe_vr::TrackedDeviceIndex_t idx = native_system->GetTrackedDeviceIndexForControllerRole(role);
-        if (idx != gbe_vr::k_InvalidDeviceIndex) {
-            dev = idx;
-        } else if (!cfg.fallback_to_head) {
-            PRINT_DEBUG("wrist controller untracked and no fallback, skipping native toast");
-            return;
+    struct Vec {
+        float v[3]{};
+        Vec cross(const Vec &b) const {
+            return {{v[1]*b.v[2] - v[2]*b.v[1], v[2]*b.v[0] - v[0]*b.v[2], v[0]*b.v[1] - v[1]*b.v[0]}};
         }
-        // else: fall through with HMD device (head fallback)
-    }
-
-    auto mat = build_anchor_matrix(anchor, cfg.offset_x, cfg.offset_y, cfg.offset_z, cfg.tilt_deg);
-    auto scene = (gbe_vr::VROverlayHandle_t)scene_overlay_handle;
-    native_overlay->SetOverlayTransformTrackedDeviceRelative(scene, dev, &mat);
-    native_overlay->SetOverlayWidthInMeters(scene, cfg.width_m);
-}
-
-void VROverlayBridge::show_native_toast(const std::string &png_path)
-{
-    if (png_path.empty()) return;
-    if (!native_available && !init_native()) return;
-    if (!native_overlay || !scene_overlay_handle) return;
-    if ((VRToastAnchor)settings->vr_overlay_config.anchor == VRToastAnchor::dashboard_only) {
-        // Dashboard-only: refresh the tab thumbnail so the menu shows latest.
-        if (dashboard_thumb_handle)
-            native_overlay->SetOverlayFromFile((gbe_vr::VROverlayHandle_t)dashboard_thumb_handle, png_path.c_str());
-        return;
-    }
-    auto scene = (gbe_vr::VROverlayHandle_t)scene_overlay_handle;
-    if (native_overlay->SetOverlayFromFile(scene, png_path.c_str()) != gbe_vr::VROverlayError_None) {
-        PRINT_DEBUG("SetOverlayFromFile failed");
-        return;
-    }
-    apply_anchor_transform();
-    if (native_overlay->ShowOverlay(scene) != gbe_vr::VROverlayError_None) {
-        PRINT_DEBUG("ShowOverlay failed");
-        return;
-    }
-    // Dashboard thumbnail mirrors the latest toast.
-    if (dashboard_thumb_handle)
-        native_overlay->SetOverlayFromFile((gbe_vr::VROverlayHandle_t)dashboard_thumb_handle, png_path.c_str());
-    scene_visible = true;
-    auto ms = (int)(toast_duration_sec() * 1000.0f);
-    scene_visible_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-    PRINT_DEBUG("native toast shown (%s)", png_path.c_str());
-}
-
-void VROverlayBridge::hide_native_scene()
-{
-    if (native_overlay && scene_visible && scene_overlay_handle) {
-        native_overlay->HideOverlay((gbe_vr::VROverlayHandle_t)scene_overlay_handle);
-    }
-    scene_visible = false;
-}
-
-void VROverlayBridge::push_dashboard_history(const VRAchToast &toast)
-{
-    VRHistoryEntry e{};
-    e.timestamp = toast.trigger_time;
-    e.title = toast.title;
-    e.description = toast.description;
-    e.achieved = toast.achieved;
-    dashboard_history.push_front(e);
-    while (dashboard_history.size() > MAX_VR_HISTORY) dashboard_history.pop_back();
-}
-
-static std::string json_escape(const std::string &s)
-{
-    std::string o;
-    o.reserve(s.size() + 8);
-    for (char c : s) {
-        switch (c) {
-            case '"': o += "\\\""; break;
-            case '\\': o += "\\\\"; break;
-            case '\n': o += "\\n"; break;
-            case '\r': o += "\\r"; break;
-            case '\t': o += "\\t"; break;
-            default: o += c; break;
+        bool normalize() {
+            const float length = std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+            if (!std::isfinite(length) || length < 0.0001f) return false;
+            for (float &x : v) x /= length;
+            return true;
+        }
+    };
+    Vec normal{}, up{}, right{};
+    for (int i = 0; i < 3; ++i) {
+        normal.v[i] = -panel.m[i][3];
+        for (int j = 0; j < 3; ++j) {
+            normal.v[i] += hand.m[j][i] * (head.m[j][3] - hand.m[j][3]);
+            up.v[i] += hand.m[j][i] * head.m[j][1];
+            right.v[i] += hand.m[j][i] * head.m[j][0];
         }
     }
-    return o;
-}
-
-std::string VROverlayBridge::write_companion_toast_file(const VRAchToast &toast)
-{
-    std::string png_str;
-    try {
-        auto tmp = std::filesystem::temp_directory_path();
-        auto json_path = tmp / "gbe_vr_achievement_toast.json";
-        auto png_path = tmp / "gbe_vr_achievement_toast.png";
-        auto dash_path = tmp / "gbe_vr_dashboard.json";
-        std::string anchor = VROverlayConfig::anchor_to_string(static_cast<VRToastAnchor>(settings->vr_overlay_config.anchor));
-        float width = settings->vr_overlay_config.width_m;
-
-        // Compose + write the toast PNG (icon + title + description + progress).
-        // Native path shows this file via SetOverlayFromFile; companion tools
-        // (OVR Toolkit / XSOverlay) can display it too.
-        png_str = png_path.string();
-        {
-            VRToastImageRequest req{};
-            req.title = toast.title;
-            req.description = toast.description;
-            req.icon_rgba = toast.icon_rgba;
-            req.icon_size = toast.icon_size;
-            req.progress = toast.progress;
-            req.max_progress = toast.max_progress;
-            req.for_progress = toast.for_progress;
-            req.rare = toast.rare;
-            req.flip_y = settings->vr_overlay_config.flip_image_y;
-            VRToastImage img{};
-            std::vector<uint8_t> png{};
-            if (ComposeVRToastImage(req, img) && EncodeVRToastPNG(img, png) && !png.empty()) {
-                std::ofstream pf(png_path, std::ios::binary | std::ios::trunc);
-                if (pf) pf.write(reinterpret_cast<const char *>(png.data()), (std::streamsize)png.size());
-                else png_str.clear();
-            } else {
-                png_str.clear();
-            }
-        }
-
-        std::ofstream f(json_path, std::ios::trunc);
-        if (!f) return png_str;
-        f << "{"
-          << "\"name\":\"" << json_escape(toast.name) << "\","
-          << "\"title\":\"" << json_escape(toast.title) << "\","
-          << "\"description\":\"" << json_escape(toast.description) << "\","
-          << "\"achieved\":" << (toast.achieved ? "true" : "false") << ","
-          << "\"for_progress\":" << (toast.for_progress ? "true" : "false") << ","
-          << "\"rare\":" << (toast.rare ? "true" : "false") << ","
-          << "\"progress\":" << toast.progress << ","
-          << "\"max_progress\":" << toast.max_progress << ","
-          << "\"anchor\":\"" << anchor << "\","
-          << "\"width_m\":" << width << ","
-          << "\"image\":\"" << json_escape(png_str) << "\""
-          << "}";
-
-        // Dashboard history snapshot for the future native tab + tools.
-        std::ofstream d(dash_path, std::ios::trunc);
-        if (d) {
-            d << "{\"history\":[";
-            bool first = true;
-            for (const auto &e : dashboard_history) {
-                if (!first) d << ",";
-                first = false;
-                d << "{\"title\":\"" << json_escape(e.title) << "\","
-                  << "\"description\":\"" << json_escape(e.description) << "\","
-                  << "\"achieved\":" << (e.achieved ? "true" : "false") << "}";
-            }
-            d << "]}";
-        }
-    } catch (...) {
-        // best-effort only
+    if (!normal.normalize()) return false;
+    auto x = up.cross(normal);
+    if (!x.normalize()) {
+        x = normal.cross(right).cross(normal);
+        if (!x.normalize()) return false;
     }
-    return png_str;
-}
-
-void VROverlayBridge::QueueToast(const VRAchToast &toast_in)
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    if (!settings || !settings->vr_overlay_config.enable_vr_overlay) return;
-
-    auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch());
-
-    VRAchToast t = toast_in;
-    t.trigger_time = now;
-
-    int delay_ms = settings->achievement_notification_delay_ms;
-    if (delay_ms <= 0) {
-        t.scheduled_show_time = now;
-    } else {
-        t.scheduled_show_time = std::max(now, last_scheduled_show_time + std::chrono::milliseconds(delay_ms));
+    const auto y = normal.cross(x);
+    for (int i = 0; i < 3; ++i) {
+        panel.m[i][0] = x.v[i];
+        panel.m[i][1] = y.v[i];
+        panel.m[i][2] = normal.v[i];
     }
-    last_scheduled_show_time = t.scheduled_show_time;
-    vr_queue.push_back(t);
-    PRINT_DEBUG("VR toast queued '%s' anchor=%s", t.name.c_str(),
-        VROverlayConfig::anchor_to_string(static_cast<VRToastAnchor>(settings->vr_overlay_config.anchor)).c_str());
-}
-
-void VROverlayBridge::ProcessQueue()
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    // Auto-hide the native scene toast when its duration elapses, even with
-    // nothing else queued. Skipped while the setup-view preview is pinned.
-    if (scene_visible && !preview_pin && std::chrono::steady_clock::now() >= scene_visible_until)
-        hide_native_scene();
-    // Live drag feedback: re-apply the transform every tick while visible so
-    // slider moves track 1:1 without waiting for a PNG re-compose.
-    if (scene_visible) apply_anchor_transform();
-    // Eager tab: create overlays as soon as an HMD session is present, even
-    // with nothing queued, so the dashboard tab exists from game start.
-    if (vr_queue.empty()) {
-        if (!overlays_created && settings && settings->vr_overlay_config.enable_vr_overlay) {
-            probe_runtime();
-            if (runtime_available) ensure_overlays();
-        }
-    } else if (!settings || !settings->vr_overlay_config.enable_vr_overlay) {
-        vr_queue.clear();
-    } else {
-        auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch());
-
-        while (!vr_queue.empty()) {
-            const auto &t = vr_queue.front();
-            if (t.scheduled_show_time > now) break;
-
-            // Dashboard history always records (dashboard_only mode included).
-            push_dashboard_history(t);
-
-            // Companion PNG+JSON always written (native path + external tools).
-            std::string png = write_companion_toast_file(t);
-            // Native path: show the PNG in-headset, or refresh the dashboard
-            // thumbnail in dashboard_only mode (no-op without SteamVR).
-            if (!png.empty()) {
-                ensure_overlays();
-                show_native_toast(png);
-            }
-
-            PRINT_DEBUG("VR toast shown '%s'", t.name.c_str());
-            vr_queue.pop_front();
-        }
-    }
-
-    // Re-pin the setup-view preview after a real toast consumed the scene
-    // overlay (or if the pin was set before native was ready).
-    if (preview_pin && !scene_visible && vr_queue.empty())
-        show_preview_toast();
-
-    // Dashboard laser-mouse input (throttled re-compose inside).
-    pump_dashboard_input();
-}
-
-void VROverlayBridge::ShowTestToast()
-{
-    VRAchToast t{};
-    t.name = "gbe_test_achievement";
-    t.title = "Test achievement";
-    t.description = "~~~ Test achievement ~~~";
-    t.achieved = true;
-    t.for_progress = false;
-    QueueToast(t);
-}
-
-void VROverlayBridge::PushAchievementList(std::vector<VRDashboardEntry> entries, const std::string &header)
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    dashboard_entries = std::move(entries);
-    if (!header.empty()) dashboard_header = header;
-    tab_dirty = true; // pump throttles the re-compose + upload
-}
-
-bool VROverlayBridge::ConsumeSaveRequest()
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    if (!save_requested) return false;
-    save_requested = false;
     return true;
 }
 
-VRDashboardSetup VROverlayBridge::current_setup_snapshot() const
+bool VROverlayBridge::apply_anchor()
 {
-    VRDashboardSetup s{};
-    if (!settings) return s;
-    int a = settings->vr_overlay_config.anchor;
-    s.anchor = a < 0 ? 0 : (a > 4 ? 4 : a);
-    s.width_m = settings->vr_overlay_config.width_m;
-    s.offset_x = settings->vr_overlay_config.offset_x;
-    s.offset_y = settings->vr_overlay_config.offset_y;
-    s.offset_z = settings->vr_overlay_config.offset_z;
-    s.tilt_deg = settings->vr_overlay_config.tilt_deg;
-    s.duration_sec = settings->vr_overlay_config.duration_sec;
-    s.suppress_desktop = settings->vr_overlay_config.suppress_desktop_achievements;
-    s.fallback_to_head = settings->vr_overlay_config.fallback_to_head;
-    s.flip_y = settings->vr_overlay_config.flip_image_y;
-    return s;
-}
-
-// Slider value ranges, mirrored in the composer bar geometry.
-static bool slider_range(VRDashWidget id, float &mn, float &mx)
-{
-    switch (id) {
-        case VRDashWidget::slider_size: mn = 0.08f; mx = 0.30f; return true;
-        case VRDashWidget::slider_ox:
-        case VRDashWidget::slider_oy:
-        case VRDashWidget::slider_oz: mn = -0.5f; mx = 0.5f; return true;
-        case VRDashWidget::slider_tilt: mn = 0.0f; mx = 90.0f; return true;
-        case VRDashWidget::slider_duration: mn = -1.0f; mx = 15.0f; return true;
-        default: return false;
-    }
-}
-
-void VROverlayBridge::apply_slider_frac(VRDashWidget id, float frac)
-{
-    if (!settings) return;
-    float mn = 0, mx = 1;
-    if (!slider_range(id, mn, mx)) return;
-    if (frac < 0) frac = 0; if (frac > 1) frac = 1;
-    float v = mn + (mx - mn) * frac;
-    switch (id) {
-        case VRDashWidget::slider_size: SetWidth(v); break;
-        case VRDashWidget::slider_ox:
-        case VRDashWidget::slider_oy:
-        case VRDashWidget::slider_oz: {
-            float x = settings->vr_overlay_config.offset_x;
-            float y = settings->vr_overlay_config.offset_y;
-            float z = settings->vr_overlay_config.offset_z;
-            if (id == VRDashWidget::slider_ox) x = v;
-            if (id == VRDashWidget::slider_oy) y = v;
-            if (id == VRDashWidget::slider_oz) z = v;
-            SetOffset(x, y, z);
-            break;
+    if (!scene || !valid() || cfg.anchor == VRToastAnchor::dashboard_only) return false;
+    auto anchor = cfg.anchor;
+    auto device = gbe_vr::k_HmdIndex;
+    auto matrix = build_anchor_matrix(anchor, cfg.offset_x, cfg.offset_y, cfg.offset_z, cfg.tilt_deg);
+    if (anchor == VRToastAnchor::left_wrist || anchor == VRToastAnchor::right_wrist) {
+        if (system) {
+            const auto role = anchor == VRToastAnchor::left_wrist ?
+                gbe_vr::ControllerRole_LeftHand : gbe_vr::ControllerRole_RightHand;
+            const auto index = system->GetTrackedDeviceIndexForControllerRole(role);
+            gbe_vr::TrackedDevicePose poses[64]{};
+            if (index > 0 && index < 64 && valid()) {
+                system->GetDeviceToAbsoluteTrackingPose(1, 0, poses, index + 1);
+                const auto &hand = poses[index];
+                const auto &head = poses[gbe_vr::k_HmdIndex];
+                if (hand.connected && hand.valid && (!cfg.face_user ||
+                    (head.valid && head.connected && face_headset(matrix, hand.transform, head.transform))))
+                    device = index;
+            }
         }
-        case VRDashWidget::slider_tilt: SetTilt(v); break;
-        case VRDashWidget::slider_duration:
-            settings->vr_overlay_config.duration_sec = v;
-            break;
-        default: break;
+        if (device == gbe_vr::k_HmdIndex) {
+            if (!cfg.fallback_to_head) return false;
+            matrix = build_anchor_matrix(VRToastAnchor::head, cfg.offset_x, cfg.offset_y, cfg.offset_z, cfg.tilt_deg);
+        }
     }
-    tab_dirty = true; // knob moves on the tab (throttled re-compose)
+    if (animation_ms) {
+        const auto now = Clock::now();
+        const auto remaining = std::min(now - started, visible_until - now);
+        const float alpha = std::clamp(std::chrono::duration<float, std::milli>(remaining).count() / animation_ms, 0.f, 1.f);
+        // Keep travel small in VR as there is no screen edge to clip against.
+        const float travel = cfg.width_m * 0.18f * (1 - alpha);
+        for (int i = 0; i < 3; ++i)
+            matrix.m[i][3] += travel * (matrix.m[i][0] * slide_x + matrix.m[i][1] * slide_y);
+        if (valid()) overlay->SetOverlayAlpha(scene, alpha);
+    }
+    return valid() && !overlay->SetOverlayTransformTrackedDeviceRelative(scene, device, &matrix) &&
+           valid() && !overlay->SetOverlayWidthInMeters(scene, cfg.width_m);
 }
 
-void VROverlayBridge::activate_widget(VRDashWidget id)
+void VROverlayBridge::hide()
 {
-    switch (id) {
-        case VRDashWidget::tab_achievements:
-            set_dash_view(VRDashboardView::achievements);
-            break;
-        case VRDashWidget::tab_setup:
-            set_dash_view(VRDashboardView::setup);
-            break;
-        case VRDashWidget::anchor_cycle:
-            if (settings) {
-                int a = settings->vr_overlay_config.anchor;
-                a = (a + 1) % 5;
-                if (a < 0) a = 0;
-                SetAnchor(static_cast<VRToastAnchor>(a));
-                tab_dirty = true;
-            }
-            break;
-        case VRDashWidget::check_suppress:
-            if (settings) {
-                settings->vr_overlay_config.suppress_desktop_achievements =
-                    !settings->vr_overlay_config.suppress_desktop_achievements;
-                tab_dirty = true;
-            }
-            break;
-        case VRDashWidget::check_fallback:
-            if (settings) {
-                settings->vr_overlay_config.fallback_to_head =
-                    !settings->vr_overlay_config.fallback_to_head;
-                tab_dirty = true;
-            }
-            break;
-        case VRDashWidget::check_flip:
-            if (settings) {
-                settings->vr_overlay_config.flip_image_y =
-                    !settings->vr_overlay_config.flip_image_y;
-                tab_dirty = true;
-            }
-            break;
-        case VRDashWidget::test_toast:
-            ShowTestToast();
-            break;
-        case VRDashWidget::save:
-            save_requested = true;
-            break;
-        default: break;
-    }
+    if (visible != Scene::hidden && valid()) overlay->HideOverlay(scene);
+    visible = Scene::hidden;
+    original.rgba.clear();
+    animation_ms = 0;
 }
 
-void VROverlayBridge::set_dash_view(VRDashboardView v)
+bool VROverlayBridge::show(VRToastImage &img, Scene kind, uint32_t duration_ms, const VRToastImageRequest &request)
 {
-    if (dash_view == v && v == VRDashboardView::achievements) return;
-    dash_view = v;
+    started = Clock::now();
+    animation_ms = request.animation_ms;
+    slide_x = request.slide_x;
+    slide_y = request.slide_y;
+    visible_until = started + std::chrono::milliseconds(duration_ms) + 2 * std::chrono::milliseconds(animation_ms);
+    if (!animation_ms && valid()) overlay->SetOverlayAlpha(scene, 1.0f);
+    if (!apply_anchor() || !valid() ||
+        overlay->SetOverlayRaw(scene, img.rgba.data(), img.WIDTH, img.HEIGHT, 4) ||
+        !valid() || overlay->ShowOverlay(scene)) {
+        hide();
+        return false;
+    }
+    visible = kind;
+    original.rgba.clear();
+    if (kind == Scene::toast && request.rare) {
+        original = img;
+        next_shimmer = started + std::chrono::milliseconds(animation_ms) + 450ms;
+    }
+    return true;
+}
+
+void VROverlayBridge::update_shimmer(Clock::time_point now)
+{
+    if (original.rgba.empty() || now < next_shimmer || !valid()) return;
+    const auto elapsed = now - started - std::chrono::milliseconds(animation_ms) - 450ms;
+    constexpr int width = VRToastImage::WIDTH, height = VRToastImage::HEIGHT;
+    if (elapsed >= 700ms) {
+        if (!overlay->SetOverlayRaw(scene, original.rgba.data(), width, height, 4))
+            original.rgba.clear();
+        return;
+    }
+    // Same diagonal sweep and tint as the desktop. Limit raw uploads to
+    // the brief effect and reuse the scratch buffer across frames.
+    next_shimmer = now + 42ms;
+    shimmer = original;
+    const float t = std::chrono::duration<float, std::milli>(elapsed).count() / 700.f;
+    const float band = width * 0.18f;
+    const float left = -band + t * (width + 2 * band);
+    for (int y = 0; y < height; ++y) {
+        const int row = cfg.flip_image_y ? height - 1 - y : y;
+        const int x0 = int(left - band * 0.5f * row / height);
+        for (int x = std::max(0, x0); x < std::min(width, x0 + int(band)); ++x) {
+            auto *p = &shimmer.rgba[(y * width + x) * 4];
+            constexpr int tint[] = {255, 224, 115};
+            for (int c = 0; c < 3; ++c) p[c] = uint8_t((78 * p[c] + 22 * tint[c]) / 100);
+        }
+    }
+    overlay->SetOverlayRaw(scene, shimmer.rgba.data(), width, height, 4);
+}
+
+bool VROverlayBridge::ShowAchievement(const VRToastImageRequest &request, uint32_t default_duration_ms)
+{
+    if (!WantsToast() || Busy()) return false;
+    VRToastImage image;
+    if (!ComposeVRToastImage(request, image, &font, description_font.empty() ? &font : &description_font)) return false;
+    const auto duration = cfg.duration_sec > 0 ? static_cast<uint32_t>(cfg.duration_sec * 1000) : default_duration_ms;
+    bool delivered = false;
+    if (cfg.anchor == VRToastAnchor::dashboard_only) {
+        if (tab_dirty) refresh_dashboard();
+        delivered = HasDashboard() && tab_uploaded && !tab_dirty;
+    } else if (IsActive()) {
+        delivered = show(image, Scene::toast, duration, request);
+    }
+    if (thumbnail && valid()) overlay->SetOverlayRaw(thumbnail, image.rgba.data(), image.WIDTH, image.HEIGHT, 4);
+    if (!companion) companion = std::make_unique<VRCompanion>();
+    companion->post(std::move(image), request, cfg);
+    return delivered;
+}
+
+void VROverlayBridge::PushAchievementList(std::vector<VRDashboardEntry> list, const std::string &title)
+{
+    entries = std::move(list);
+    header = title;
+    page = 0;
     tab_dirty = true;
-    if (v == VRDashboardView::setup) {
-        preview_pin = true;
-        show_preview_toast();
-    } else {
-        preview_pin = false;
-        hide_native_scene();
+}
+
+void VROverlayBridge::refresh_dashboard()
+{
+    if (!HasDashboard()) return;
+    next_compose = Clock::now() + 150ms;
+    VRDashboardImage img;
+    std::vector<VRDashHitRect> next_hits;
+    const bool composed = setup ?
+        ComposeVRDashboardSetupImage(cfg, save_status.empty() ? "Toast Setup" : save_status, img, next_hits, cfg.flip_image_y) :
+        ComposeVRDashboardImage(entries, header, img, cfg.flip_image_y, &next_hits, page, &font);
+    if (!composed || !valid() || overlay->SetOverlayRaw(dash, img.rgba.data(), img.WIDTH, img.HEIGHT, 4)) return;
+    if (!tab_uploaded && thumbnail && valid())
+        overlay->SetOverlayRaw(thumbnail, img.rgba.data(), img.WIDTH, img.HEIGHT, 4);
+    hits = std::move(next_hits);
+    tab_flipped = cfg.flip_image_y;
+    tab_dirty = false;
+    tab_uploaded = true;
+    if (companion) companion->post(std::move(img));
+}
+
+std::optional<VROverlayConfig> VROverlayBridge::ConsumeSaveRequest()
+{
+    return std::exchange(pending_save, std::nullopt);
+}
+
+void VROverlayBridge::SaveResult(bool success)
+{
+    save_status = success ? "Settings saved" : "Could not save settings";
+    tab_dirty = true;
+}
+
+void VROverlayBridge::preview(bool test)
+{
+    if (!setup || !scene || visible == Scene::toast || cfg.anchor == VRToastAnchor::dashboard_only) return;
+    next_preview = Clock::now() + 1s;
+    VRToastImageRequest request{};
+    request.title = test ? "Test achievement" : "Preview toast";
+    request.description = test ? "Test achievement" : "Tune until readable at a glance";
+    request.flip_y = cfg.flip_image_y;
+    VRToastImage image;
+    if (ComposeVRToastImage(request, image, &font, description_font.empty() ? &font : &description_font))
+        show(image, test ? Scene::test : Scene::preview, 3000, request);
+}
+
+void VROverlayBridge::leave_setup()
+{
+    drag = VRDashWidget::none;
+    if (!setup) return;
+    setup = false;
+    tab_dirty = true;
+    save_status.clear();
+    if (visible == Scene::preview || visible == Scene::test) hide();
+}
+
+void VROverlayBridge::slider(VRDashWidget id, float fraction)
+{
+    const auto f = std::clamp(fraction, 0.0f, 1.0f);
+    switch (id) {
+        case VRDashWidget::slider_size: cfg.width_m = 0.08f + 0.22f * f; break;
+        case VRDashWidget::slider_ox: cfg.offset_x = f - 0.5f; break;
+        case VRDashWidget::slider_oy: cfg.offset_y = f - 0.5f; break;
+        case VRDashWidget::slider_oz: cfg.offset_z = f - 0.5f; break;
+        case VRDashWidget::slider_tilt: cfg.tilt_deg = 90 * f; break;
+        case VRDashWidget::slider_duration: cfg.duration_sec = 16 * f - 1; break;
+        default: return;
+    }
+    save_status.clear();
+    tab_dirty = true;
+}
+
+void VROverlayBridge::activate(VRDashWidget id)
+{
+    tab_dirty = true;
+    save_status.clear();
+    switch (id) {
+        case VRDashWidget::tab_achievements: leave_setup(); break;
+        case VRDashWidget::tab_setup: setup = true; break;
+        case VRDashWidget::previous_page: if (page) --page; break;
+        case VRDashWidget::next_page: if ((page + 1) * VR_PAGE_SIZE < entries.size()) ++page; break;
+        case VRDashWidget::anchor_cycle:
+            cfg.anchor = static_cast<VRToastAnchor>((static_cast<int>(cfg.anchor) + 1) % 5);
+            if (cfg.anchor == VRToastAnchor::dashboard_only) hide();
+            next_preview = {};
+            break;
+        case VRDashWidget::check_suppress: cfg.suppress_desktop_achievements = !cfg.suppress_desktop_achievements; break;
+        case VRDashWidget::check_face_user: cfg.face_user = !cfg.face_user; break;
+        case VRDashWidget::check_fallback: cfg.fallback_to_head = !cfg.fallback_to_head; break;
+        case VRDashWidget::check_flip:
+            cfg.flip_image_y = !cfg.flip_image_y;
+            if (visible == Scene::preview) hide();
+            next_preview = {};
+            break;
+        case VRDashWidget::test_toast: preview(true); break;
+        case VRDashWidget::save: pending_save = cfg; break;
+        default: break;
     }
 }
 
-void VROverlayBridge::show_preview_toast()
+void VROverlayBridge::pump_input()
 {
-    if (!settings) return;
-    VRAchToast t{};
-    t.name = "gbe_preview_toast";
-    t.title = "Preview toast";
-    t.description = "Tune until readable at a glance";
-    t.achieved = true;
-    std::string png = write_companion_toast_file(t);
-    if (!png.empty()) {
-        ensure_overlays();
-        show_native_toast(png);
-        // Pin: no auto-hide while the setup view is open.
-        scene_visible_until = std::chrono::steady_clock::time_point::max();
-    }
-}
-
-void VROverlayBridge::pump_dashboard_input()
-{
-    // Lock is held by ProcessQueue().
-    if (!native_available || !native_overlay || !dashboard_overlay_handle) return;
-    auto dash = (gbe_vr::VROverlayHandle_t)dashboard_overlay_handle;
-    for (int n = 0; n < 32; ++n) {
-        gbe_vr::VREvent_Compat_t ev{};
-        if (!native_overlay->PollNextOverlayEvent(dash, &ev, (uint32_t)sizeof(ev))) break;
-        if (ev.event_type != gbe_vr::k_VREvent_MouseMove &&
-            ev.event_type != gbe_vr::k_VREvent_MouseButtonDown &&
-            ev.event_type != gbe_vr::k_VREvent_MouseButtonUp)
-            continue;
-        // Mouse scale == texture px; GL bottom-left origin -> canvas top-left.
-        float cx = ev.mouse.x;
-        float cy = (float)VRDashboardImage::HEIGHT - ev.mouse.y;
-        bool left = (ev.mouse.button & gbe_vr::k_VRMouseButton_Left) != 0;
-
-        if (ev.event_type == gbe_vr::k_VREvent_MouseButtonUp) {
-            dash_mouse_down = false;
-            drag_widget = VRDashWidget::none;
+    using namespace gbe_vr;
+    for (int n = 0; n < 32 && HasDashboard(); ++n) {
+        VREvent_Compat_t ev{};
+        if (!overlay->PollNextOverlayEvent(dash, &ev, sizeof(ev))) break;
+        if (ev.event_type == k_VREvent_OverlayHidden || ev.event_type == k_VREvent_DashboardDeactivated) {
+            leave_setup();
             continue;
         }
-        if (ev.event_type == gbe_vr::k_VREvent_MouseButtonDown && left) {
-            dash_mouse_down = true;
-            // Topmost widget wins: hits are recorded back-to-front, scan reverse.
-            for (size_t i = dash_hits.size(); i-- > 0;) {
-                const auto &h = dash_hits[i];
-                if (cx >= h.x0 && cx < h.x1 && cy >= h.y0 && cy < h.y1) {
-                    float mn = 0, mx = 1;
-                    if (slider_range(h.id, mn, mx)) {
-                        drag_widget = h.id;
-                        // Bar spans the hit rect horizontally.
-                        float frac = (h.x1 > h.x0) ? (cx - (float)h.x0) / (float)(h.x1 - h.x0) : 0.0f;
-                        apply_slider_frac(h.id, frac);
-                    } else {
-                        activate_widget(h.id);
-                    }
+        if (ev.event_type == k_VREvent_MouseButtonUp) {
+            drag = VRDashWidget::none;
+            continue;
+        }
+        const bool down = ev.event_type == k_VREvent_MouseButtonDown && (ev.mouse.button & k_VRMouseButton_Left);
+        if (!down && (ev.event_type != k_VREvent_MouseMove || drag == VRDashWidget::none)) continue;
+        const float x = ev.mouse.x, y = tab_flipped ? ev.mouse.y : VRDashboardImage::HEIGHT - ev.mouse.y;
+        if (!std::isfinite(x) || !std::isfinite(y)) continue;
+        if (down) drag = VRDashWidget::none;
+        for (const auto &hit : hits) {
+            if (down) {
+                if (x < hit.x0 || x >= hit.x1 || y < hit.y0 || y >= hit.y1) continue;
+                if (hit.id >= VRDashWidget::slider_size && hit.id <= VRDashWidget::slider_duration)
+                    drag = hit.id;
+                else {
+                    activate(hit.id);
                     break;
                 }
             }
-            continue;
-        }
-        // MouseMove: drag the active slider.
-        if (ev.event_type == gbe_vr::k_VREvent_MouseMove && dash_mouse_down &&
-            drag_widget != VRDashWidget::none) {
-            for (size_t i = dash_hits.size(); i-- > 0;) {
-                const auto &h = dash_hits[i];
-                if (h.id == drag_widget) {
-                    float frac = (h.x1 > h.x0) ? (cx - (float)h.x0) / (float)(h.x1 - h.x0) : 0.0f;
-                    apply_slider_frac(h.id, frac);
-                    break;
-                }
+            if (drag == hit.id) {
+                slider(drag, (x - hit.x0) / (hit.x1 - hit.x0));
+                break;
             }
         }
     }
-    // Throttled tab re-compose (slider drags flood move events).
-    if (tab_dirty) {
-        auto now = std::chrono::steady_clock::now();
-        if (now - last_tab_compose >= std::chrono::milliseconds(150)) {
-            refresh_dashboard_texture();
-        }
+    if (setup && HasDashboard() && !overlay->IsOverlayVisible(dash)) leave_setup();
+}
+
+void VROverlayBridge::Tick()
+{
+    if (!cfg.enable_vr_overlay) return;
+    const auto now = Clock::now();
+    if (overlay && !valid()) {
+        close_native();
+        next_probe = {};
     }
+    if (now >= next_probe) probe();
+    if (!valid()) return;
+    if (visible != Scene::hidden && visible != Scene::preview && now >= visible_until) hide();
+    if (dash) pump_input();
+    if (visible != Scene::hidden && !apply_anchor()) hide();
+    if (visible == Scene::toast) update_shimmer(now);
+    if (setup && visible == Scene::hidden && now >= next_preview && cfg.anchor != VRToastAnchor::dashboard_only)
+        preview(false);
+    if (tab_dirty && now >= next_compose) refresh_dashboard();
 }
 
-void VROverlayBridge::refresh_dashboard_texture()
-{
-    // Lock is held by callers (ensure_overlays / pump_dashboard_input).
-    if (!native_available || !native_overlay || !dashboard_overlay_handle) return;
-    try {
-        auto tmp = std::filesystem::temp_directory_path();
-        auto png_path = tmp / "gbe_vr_dashboard.png";
-        bool flip = settings && settings->vr_overlay_config.flip_image_y;
-        dash_hits.clear();
-        VRDashboardImage img{};
-        std::vector<uint8_t> png{};
-        bool composed = false;
-        if (dash_view == VRDashboardView::setup) {
-            composed = ComposeVRDashboardSetupImage(
-                current_setup_snapshot(), "Toast Setup", img, dash_hits, flip);
-        } else {
-            composed = ComposeVRDashboardImage(
-                dashboard_entries, dashboard_header, img, flip, &dash_hits);
-        }
-        if (composed && EncodeVRDashboardPNG(img, png) && !png.empty()) {
-            std::ofstream pf(png_path, std::ios::binary | std::ios::trunc);
-            if (!pf) return;
-            pf.write(reinterpret_cast<const char *>(png.data()), (std::streamsize)png.size());
-            pf.close();
-            if (native_overlay->SetOverlayFromFile(
-                    (gbe_vr::VROverlayHandle_t)dashboard_overlay_handle,
-                    png_path.string().c_str()) != gbe_vr::VROverlayError_None) {
-                PRINT_DEBUG("dashboard texture upload failed");
-            }
-        }
-        tab_dirty = false;
-        last_tab_compose = std::chrono::steady_clock::now();
-    } catch (const std::exception &e) {
-        PRINT_DEBUG("dashboard texture failed: %s", e.what());
-    } catch (...) {
-    }
-}
-
-size_t VROverlayBridge::DashboardHistorySize() const
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    return dashboard_history.size();
-}
-
-bool VROverlayBridge::DashboardHistoryEntry(size_t idx, std::string &title, std::string &desc, bool &achieved) const
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    if (idx >= dashboard_history.size()) return false;
-    const auto &e = dashboard_history[idx];
-    title = e.title;
-    desc = e.description;
-    achieved = e.achieved;
-    return true;
-}
-
-void VROverlayBridge::SetAnchor(VRToastAnchor a)
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    if (settings) settings->vr_overlay_config.anchor = static_cast<int>(a);
-    apply_anchor_transform();
-}
-
-void VROverlayBridge::SetWidth(float w_m)
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    if (!settings) return;
-    if (w_m < 0.08f) w_m = 0.08f;
-    if (w_m > 0.30f) w_m = 0.30f;
-    settings->vr_overlay_config.width_m = w_m;
-    apply_anchor_transform();
-}
-
-void VROverlayBridge::SetOffset(float x, float y, float z)
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    if (!settings) return;
-    settings->vr_overlay_config.offset_x = x;
-    settings->vr_overlay_config.offset_y = y;
-    settings->vr_overlay_config.offset_z = z;
-    apply_anchor_transform();
-}
-
-void VROverlayBridge::SetTilt(float deg)
-{
-    std::lock_guard<std::recursive_mutex> lock(vr_mutex);
-    if (settings) settings->vr_overlay_config.tilt_deg = deg;
-    apply_anchor_transform();
-}
-
-VRToastAnchor VROverlayBridge::GetAnchor() const
-{
-    if (!settings) return VRToastAnchor::left_wrist;
-    return static_cast<VRToastAnchor>(settings->vr_overlay_config.anchor);
-}
-
-#endif // EMU_OVERLAY
+#endif
