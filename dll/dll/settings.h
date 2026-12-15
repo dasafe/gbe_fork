@@ -281,6 +281,8 @@ public:
 
     //steamhttp external download support
     bool download_steamhttp_requests = false;
+    bool steamhttp_live_requests = false;
+    bool steamhttp_diagnostics = false;
     bool force_steamhttp_success = false;
     
     // use new app_ticket auth instead of old one

@@ -16,6 +16,19 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_http.h"
+#include <fstream>
+#include <ctime>
+#include <climits>
+#ifdef _WIN32
+#include <wincrypt.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "crypt32.lib")
+#endif
+#endif
+
+namespace {
+std::string ascii_lower(std::string name);
+}
 
 Steam_HTTP::Steam_HTTP(class Settings *settings, class Networking *network, class SteamCallResults *callback_results, class SteamCallBacks *callbacks)
 {
@@ -23,6 +36,7 @@ Steam_HTTP::Steam_HTTP(class Settings *settings, class Networking *network, clas
     this->network = network;
     this->callback_results = callback_results;
     this->callbacks = callbacks;
+    diagnose(nullptr, "init");
 }
 
 Steam_Http_Request *Steam_HTTP::get_request(HTTPRequestHandle hRequest)
@@ -46,15 +60,12 @@ void Steam_HTTP::create_http_request_web( struct Steam_Http_Request &request, un
         url_path = url_path.substr(0, last_non_slash + 1);
     }
 
-    PRINT_DEBUG("parsed url path '%.*s'", url_path.size(), url_path.data());
-
     if (!url_path.empty()) {
         request.target_filepath =
             Local_Storage::get_game_settings_path()
             + "http" + PATH_SEPARATOR
             + Local_Storage::sanitize_string(std::string(url_path));
-        PRINT_DEBUG("parsed filepath (absolute) '%s'", request.target_filepath.c_str());
-        
+
         auto file_size = file_size_(request.target_filepath);
         if (file_size > 0) {
             request.response.resize(file_size);
@@ -106,14 +117,11 @@ void Steam_HTTP::create_http_request_file( struct Steam_Http_Request &request, u
         }
     }
 
-    PRINT_DEBUG("parsed url path '%.*s'", url_path.size(), url_path.data());
-
     if (!url_path.empty()) {
         request.target_filepath = common_helpers::to_absolute(
             url_path,
             get_full_program_path()
         );
-        PRINT_DEBUG("parsed filepath (absolute) '%s'", request.target_filepath.c_str());
 
         unsigned int file_size = file_size_(request.target_filepath);
         if (file_size > 0) {
@@ -134,7 +142,7 @@ void Steam_HTTP::create_http_request_file( struct Steam_Http_Request &request, u
 // or such.
 HTTPRequestHandle Steam_HTTP::CreateHTTPRequest( EHTTPMethod eHTTPRequestMethod, const char *pchAbsoluteURL )
 {
-    PRINT_DEBUG("%i '%s'", eHTTPRequestMethod, pchAbsoluteURL);
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     if (!pchAbsoluteURL) return INVALID_HTTPREQUEST_HANDLE;
@@ -143,9 +151,9 @@ HTTPRequestHandle Steam_HTTP::CreateHTTPRequest( EHTTPMethod eHTTPRequestMethod,
     
     unsigned url_index = 0;
     unsigned file_index = 0;
-    if (url.rfind("https://", 0) == 0) {
+    if (ascii_lower(std::string(url.substr(0, 8))) == "https://") {
         url_index = sizeof("https://") - 1;
-    } else if (url.rfind("http://", 0) == 0) {
+    } else if (ascii_lower(std::string(url.substr(0, 7))) == "http://") {
         url_index = sizeof("http://") - 1;
     } else if (url.rfind("file:/", 0) == 0) {
         file_index = sizeof("file:/") - 1;
@@ -159,18 +167,21 @@ HTTPRequestHandle Steam_HTTP::CreateHTTPRequest( EHTTPMethod eHTTPRequestMethod,
     request.request_method = eHTTPRequestMethod;
     request.url = url;
     request.context_value = 0;
-    request.protocol = Steam_Http_Request::Protocol_t::Web; // force web request anyway to keep compatibility
     request.handle = http_handle;
 
     if (url_index > 0) {
         PRINT_DEBUG("URL is a web link");
-        create_http_request_web(request, url_index);
+        if (!settings->steamhttp_live_requests || settings->disable_networking)
+            create_http_request_web(request, url_index);
     } else if (file_index > 0) {
         PRINT_DEBUG("URL is a filepath");
         create_http_request_file(request, file_index);
-
+    } else {
+        diagnose(&request, "unsupported-url");
+        return INVALID_HTTPREQUEST_HANDLE;
     }
 
+    diagnose(&request, "create");
     requests.emplace_back(std::move(request)); // request object reference is invalidated after this move, be careful!
     return http_handle;
 }
@@ -184,7 +195,7 @@ bool Steam_HTTP::SetHTTPRequestContextValue( HTTPRequestHandle hRequest, uint64 
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     Steam_Http_Request *request = get_request(hRequest);
-    if (!request) {
+    if (!request || request->sent) {
         return false;
     }
 
@@ -202,11 +213,11 @@ bool Steam_HTTP::SetHTTPRequestNetworkActivityTimeout( HTTPRequestHandle hReques
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     Steam_Http_Request *request = get_request(hRequest);
-    if (!request) {
+    if (!request || request->sent) {
         return false;
     }
 
-    request->timeout_sec = unTimeoutSeconds;
+    request->timeout_sec = static_cast<long>((std::min<uint64>)(unTimeoutSeconds, LONG_MAX));
     return true;
 }
 
@@ -215,24 +226,22 @@ bool Steam_HTTP::SetHTTPRequestNetworkActivityTimeout( HTTPRequestHandle hReques
 // return false if the handle is invalid or the request is already sent.
 bool Steam_HTTP::SetHTTPRequestHeaderValue( HTTPRequestHandle hRequest, const char *pchHeaderName, const char *pchHeaderValue )
 {
-    PRINT_DEBUG("'%s'='%s'", pchHeaderName, pchHeaderValue);
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    if (!pchHeaderName || !pchHeaderValue) return false;
-    if (common_helpers::str_cmp_insensitive(pchHeaderName, "User-Agent")) return false;
+    if (!pchHeaderName || !pchHeaderValue || strpbrk(pchHeaderName, "\r\n:") ||
+        strpbrk(pchHeaderValue, "\r\n")) return false;
+    if (common_helpers::str_cmp_insensitive(pchHeaderName, "user-agent")) return false;
 
     Steam_Http_Request *request = get_request(hRequest);
-    if (!request) {
+    if (!request || request->sent) {
         return false;
     }
 
-    // FIX: appid 1902490 adds the header "Cache-Control: only-if-cached, max-stale=2678400"
-    // which means a response is returned back only if it was already cached, otherwise the server has to send a 504 "Gateway Timeout"
-    // just bypass the known ones to be on the safe side
-    if (common_helpers::str_cmp_insensitive(pchHeaderName, "Cache-Control")) return true;
-    if (common_helpers::str_cmp_insensitive(pchHeaderName, "Accept")) return true;
-
-    request->headers[pchHeaderName] = pchHeaderValue;
+    auto name = ascii_lower(pchHeaderName);
+    // Let curl derive framing from the exact binary payload.
+    if (name == "content-length" || name == "transfer-encoding") return false;
+    request->headers[name] = pchHeaderValue;
     return true;
 }
 
@@ -242,12 +251,12 @@ bool Steam_HTTP::SetHTTPRequestHeaderValue( HTTPRequestHandle hRequest, const ch
 // handle is invalid or the request is already sent.
 bool Steam_HTTP::SetHTTPRequestGetOrPostParameter( HTTPRequestHandle hRequest, const char *pchParamName, const char *pchParamValue )
 {
-    PRINT_DEBUG("'%s' = '%s'", pchParamName, pchParamValue);
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     if (!pchParamName || !pchParamValue) return false;
     Steam_Http_Request *request = get_request(hRequest);
-    if (!request) {
+    if (!request || request->sent) {
         return false;
     }
     if (request->request_method != EHTTPMethod::k_EHTTPMethodGET &&
@@ -255,323 +264,291 @@ bool Steam_HTTP::SetHTTPRequestGetOrPostParameter( HTTPRequestHandle hRequest, c
         request->request_method != EHTTPMethod::k_EHTTPMethodPOST) {
         return false;
     }
-    if (request->post_raw.size()) return false;
+    if (request->raw_body_set) return false;
 
     request->get_or_post_params[pchParamName] = pchParamValue;
     return true;
 }
 
-static int curl_debug_trace(
-    CURL *handle, curl_infotype type,
-    char *data, size_t size,
-    void *clientp
-)
+namespace {
+const char *method_name(EHTTPMethod method)
 {
-    // https://curl.se/libcurl/c/CURLOPT_DEBUGFUNCTION.html
-    std::string text{};
-    switch (type) {
-        case CURLINFO_TEXT: text = "Info: " + std::string(data, size); break;
-        case CURLINFO_HEADER_IN: text = "<= Recv header"; break;
-        case CURLINFO_HEADER_OUT: text = "=> Send header"; break;
-        case CURLINFO_DATA_IN: text = "<= Recv data"; break;
-        case CURLINFO_DATA_OUT: text = "=> Send data"; break;
-        case CURLINFO_SSL_DATA_OUT: text = "=> Send SSL data"; break;
-        case CURLINFO_SSL_DATA_IN: text = "<= Recv SSL data"; break;
-
-        default: text = "[X] ERROR: unknown callback type"; break;
+    switch (method) {
+    case k_EHTTPMethodGET: return "GET";
+    case k_EHTTPMethodHEAD: return "HEAD";
+    case k_EHTTPMethodPOST: return "POST";
+    case k_EHTTPMethodPUT: return "PUT";
+    case k_EHTTPMethodDELETE: return "DELETE";
+    case k_EHTTPMethodOPTIONS: return "OPTIONS";
+    case k_EHTTPMethodPATCH: return "PATCH";
+    default: return nullptr;
     }
-
-    PRINT_DEBUG("%s", text.c_str());
-    return 0;
 }
 
-
-void Steam_HTTP::online_http_request(Steam_Http_Request *request, SteamAPICall_t call_res_id)
+std::string ascii_lower(std::string name)
 {
-    PRINT_DEBUG("attempting to download from url: '%s', target filepath: '%s'",
-        request->url.c_str(), request->target_filepath.c_str());
+    for (char &c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return name;
+}
 
-    const auto send_callresult = [=]() -> void {
-        struct HTTPRequestCompleted_t data{};
-        data.m_hRequest = request->handle;
-        data.m_ulContextValue = request->context_value;
-        data.m_unBodySize = static_cast<uint32>(request->response.size());
-        if (request->response.empty() && !settings->force_steamhttp_success) {
-            data.m_bRequestSuccessful = false;
-            data.m_eStatusCode = k_EHTTPStatusCode404NotFound;
-        } else {
-            data.m_bRequestSuccessful = true;
-            data.m_eStatusCode = k_EHTTPStatusCode200OK;
-        }
+std::string log_host(const std::string &url)
+{
+    std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> parsed(curl_url(), curl_url_cleanup);
+    char *host = nullptr;
+    if (!parsed || curl_url_set(parsed.get(), CURLUPART_URL, url.c_str(), 0) ||
+        curl_url_get(parsed.get(), CURLUPART_HOST, &host, 0)) return "-";
+    std::string value(host);
+    curl_free(host);
+    if (value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._:[]") != std::string::npos) return "-";
+    return value;
+}
 
-        callback_results->addCallResult(call_res_id, data.k_iCallback, &data, sizeof(data));
-        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-    };
+#ifdef _WIN32
+// The bundled mbedTLS backend needs a PEM bundle, unlike Schannel.
+std::string windows_roots()
+{
+    std::string pem;
+    HCERTSTORE store = CertOpenSystemStoreW(0, L"ROOT");
+    if (!store) return pem;
+    PCCERT_CONTEXT cert = nullptr;
+    while ((cert = CertEnumCertificatesInStore(store, cert))) {
+        DWORD size = 0;
+        if (!CryptBinaryToStringA(cert->pbCertEncoded, cert->cbCertEncoded, CRYPT_STRING_BASE64HEADER, nullptr, &size)) continue;
+        std::string encoded(size, '\0');
+        if (CryptBinaryToStringA(cert->pbCertEncoded, cert->cbCertEncoded, CRYPT_STRING_BASE64HEADER, encoded.data(), &size))
+            pem.append(encoded.c_str());
+    }
+    CertCloseStore(store, 0);
+    return pem;
+}
+#endif
 
-    std::size_t filename_part = request->target_filepath.find_last_of("\\/");
-    std::string directory_path{};
-    std::string file_name{};
-    if (filename_part != std::string::npos) {
-        filename_part += 1; // point at filename, not the '/' or '\'
-        directory_path = request->target_filepath.substr(0, filename_part);
-        file_name = request->target_filepath.substr(filename_part);
+size_t receive_header(char *ptr, size_t size, size_t count, void *ctx)
+{
+    auto &request = *static_cast<Steam_Http_Request *>(ctx);
+    std::string_view line(ptr, size * count);
+    auto colon = line.find(':');
+    if (line.substr(0, 5) == "HTTP/") {
+        request.response_headers.clear();
+        request.response.clear();
+    } else if (colon != std::string_view::npos) {
+        auto value = line.substr(colon + 1);
+        value = value.substr(0, value.find_last_not_of(" \t\r\n") + 1);
+        if (!value.empty()) value.remove_prefix(value.find_first_not_of(" \t"));
+        request.response_headers[ascii_lower(std::string(line.substr(0, colon)))] = std::string(value);
+    }
+    return line.size();
+}
+
+size_t receive_body(char *ptr, size_t size, size_t count, void *ctx)
+{
+    auto &body = static_cast<Steam_Http_Request *>(ctx)->response;
+    if (size * count > UINT32_MAX - body.size()) return 0;
+    body.append(ptr, size * count);
+    return size * count;
+}
+}
+
+void Steam_HTTP::diagnose(const Steam_Http_Request *request, const char *source, long status, int error)
+{
+    if (!settings->steamhttp_diagnostics) return;
+    auto app = settings->get_local_game_id().AppID();
+    auto dir = std::filesystem::u8path(Local_Storage::get_user_appdata_path()) / std::to_string(app);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return;
+    auto path = dir / "steamhttp.log";
+    auto length = std::filesystem::file_size(path, ec);
+    std::ofstream out(path, !ec && length >= 4 * 1024 * 1024 ? std::ios::trunc : std::ios::app);
+    out << std::time(nullptr) << " app=" << app << " source=" << source;
+    if (request) {
+        auto method = method_name(request->request_method);
+        out << " id=" << request->handle << " method=" << (method ? method : "unknown")
+            << " host=" << (request->protocol == Steam_Http_Request::Protocol_t::Web ? log_host(request->url) : "-")
+            << " status=" << status << " curl=" << error << " bytes=" << request->response.size();
     } else {
-        directory_path = ".";
-        file_name = request->target_filepath;
+        out << " live=" << settings->steamhttp_live_requests << " download=" << settings->download_steamhttp_requests << " disable_networking=" << settings->disable_networking;
     }
-    PRINT_DEBUG("directory: '%s', filename '%s'", directory_path.c_str(), file_name.c_str());
-    Local_Storage::store_file_data(directory_path, file_name, (char *)"", sizeof("")); // create empty file
-
-    FILE *hfile = nullptr;
-
-    {
-        const auto fsp = std::filesystem::u8path(request->target_filepath);
-#if defined(__WINDOWS__)
-        // TODO use "\\?\" to solve max path problem
-        // https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation
-        // note that this bypasses the NT object manager, note from above link:
-        // "File I/O functions in the Windows API convert "/" to "\" as part of converting the name to an NT-style name, except when using the "\\?\" prefix"
-        hfile = _wfopen(fsp.c_str(), L"wb");
-#else
-        hfile = std::fopen(fsp.c_str(), "wb");
-#endif
-    }
-
-    if (!hfile) {
-        PRINT_DEBUG("failed to open file for writing");
-        send_callresult();
-        return;
-    }
-    CURL *chttp = curl_easy_init();
-    if (!chttp) {
-        fclose(hfile);
-        PRINT_DEBUG("curl_easy_init() failed");
-        send_callresult();
-        return;
-    }
-
-#ifndef EMU_RELEASE_BUILD
-    curl_easy_setopt(chttp, CURLOPT_DEBUGFUNCTION, curl_debug_trace);
-    curl_easy_setopt(chttp, CURLOPT_VERBOSE, 1L);
-#endif
-    
-    // headers
-    std::vector<std::string> headers{};
-    for (const auto &hdr : request->headers) {
-        std::string new_header = hdr.first + ": " + hdr.second;
-        PRINT_DEBUG("CURL header: '%s'", new_header.c_str());
-        headers.push_back(new_header);
-    }
-
-    struct curl_slist *headers_list = nullptr;
-    for (const auto &hrd : headers) {
-        headers_list = curl_slist_append(headers_list, hrd.c_str());
-    }
-    curl_easy_setopt(chttp, CURLOPT_HTTPHEADER, headers_list);
-    
-    // request method
-    switch (request->request_method)
-    {
-    case EHTTPMethod::k_EHTTPMethodGET:
-        PRINT_DEBUG("CURL method type: GET");
-        curl_easy_setopt(chttp, CURLOPT_HTTPGET, 1L);
-    break;
-    
-    case EHTTPMethod::k_EHTTPMethodHEAD:
-        PRINT_DEBUG("CURL method type: HEAD");
-        curl_easy_setopt(chttp, CURLOPT_NOBODY, 1L);
-    break;
-    
-    case EHTTPMethod::k_EHTTPMethodPOST:
-        PRINT_DEBUG("CURL method type: POST");
-        curl_easy_setopt(chttp, CURLOPT_POST, 1L);
-    break;
-    
-    case EHTTPMethod::k_EHTTPMethodPUT:
-        PRINT_DEBUG("TODO CURL method type: PUT");
-        curl_easy_setopt(chttp, CURLOPT_UPLOAD, 1L); // CURLOPT_PUT "This option is deprecated since version 7.12.1. Use CURLOPT_UPLOAD."
-    break;
-    
-    case EHTTPMethod::k_EHTTPMethodDELETE:
-        PRINT_DEBUG("TODO CURL method type: DELETE");
-        headers_list = curl_slist_append(headers_list, "Content-Type: application/x-www-form-urlencoded");
-        headers_list = curl_slist_append(headers_list, "Accept: application/json,application/x-www-form-urlencoded,text/html,application/xhtml+xml,application/xml");
-        curl_easy_setopt(chttp, CURLOPT_CUSTOMREQUEST, "DELETE"); // https://stackoverflow.com/a/34751940
-    break;
-    
-    case EHTTPMethod::k_EHTTPMethodOPTIONS:
-        PRINT_DEBUG("TODO CURL method type: OPTIONS");
-        curl_easy_setopt(chttp, CURLOPT_CUSTOMREQUEST, "OPTIONS");
-    break;
-    
-    case EHTTPMethod::k_EHTTPMethodPATCH:
-        PRINT_DEBUG("TODO CURL method type: PATCH");
-        headers_list = curl_slist_append(headers_list, "Content-Type: application/x-www-form-urlencoded");
-        headers_list = curl_slist_append(headers_list, "Accept: application/json,application/x-www-form-urlencoded,text/html,application/xhtml+xml,application/xml");
-        curl_easy_setopt(chttp, CURLOPT_CUSTOMREQUEST, "PATCH");
-    break;
-    
-    default:
-        break;
-    }
-    
-    curl_easy_setopt(chttp, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(chttp, CURLOPT_WRITEDATA, (void *)hfile);
-    curl_easy_setopt(chttp, CURLOPT_TIMEOUT, request->timeout_sec);
-    curl_easy_setopt(chttp, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(chttp, CURLOPT_USE_SSL, request->requires_valid_ssl ? CURLUSESSL_TRY : CURLUSESSL_NONE);
-    curl_easy_setopt(chttp, CURLOPT_SSL_VERIFYPEER, 0L);
-
-    // post data, or get params
-    std::string post_data{};
-    if (request->get_or_post_params.size()) {
-        for (const auto &pdata : request->get_or_post_params) {
-            char *form_encoded_key = curl_easy_escape(chttp, pdata.first.c_str(), (int)pdata.first.size());
-            char *form_encoded_val = curl_easy_escape(chttp, pdata.second.c_str(), (int)pdata.second.size());
-            if (form_encoded_key && form_encoded_val) {
-                post_data += form_encoded_key + std::string("=") + form_encoded_val + "&";
-            }
-            if (form_encoded_key) curl_free(form_encoded_key);
-            if (form_encoded_val) curl_free(form_encoded_val);
-        }
-        if (post_data.size()) post_data = post_data.substr(0, post_data.size() - 1); // remove the last "&"
-        if (request->request_method == EHTTPMethod::k_EHTTPMethodGET) {
-            request->url += "?" + post_data;
-            PRINT_DEBUG("GET URL with params (url-encoded): '%s'", request->url.c_str());
-        } else {
-            PRINT_DEBUG("POST form data (url-encoded): '%s'", post_data.c_str());
-            curl_easy_setopt(chttp, CURLOPT_POSTFIELDS, post_data.c_str());
-        }
-    } else if (request->post_raw.size()) {
-        PRINT_DEBUG("POST form data (raw): '%s'", request->post_raw.c_str());
-        curl_easy_setopt(chttp, CURLOPT_POSTFIELDS, request->post_raw.c_str());
-    }
-
-    curl_easy_setopt(chttp, CURLOPT_URL, request->url.c_str());
-    
-    CURLcode res_curl = curl_easy_perform(chttp);
-    curl_slist_free_all(headers_list);
-    curl_easy_cleanup(chttp);
-
-    fclose(hfile);
-    headers.clear();
-
-    PRINT_DEBUG("CURL error code for '%s' [%i = '%s'] (OK == 0)", request->url.c_str(), (int)res_curl, curl_easy_strerror(res_curl));
-    
-    unsigned int file_size = file_size_(request->target_filepath);
-    if (file_size) {
-        request->response.resize(static_cast<size_t>(file_size));
-        long long read = Local_Storage::get_file_data(request->target_filepath, (char *)&request->response[0], file_size);
-        if (read < 0) read = 0;
-        request->response.resize(static_cast<size_t>(read));
-    }
-    
-    send_callresult();
+    out << '\n';
 }
 
-// Sends the HTTP request, will return false on a bad handle, otherwise use SteamCallHandle to wait on
-// asynchronous response via callback.
-//
-// Note: If the user is in offline mode in Steam, then this will add a only-if-cached cache-control 
-// header and only do a local cache lookup rather than sending any actual remote request.
-bool Steam_HTTP::SendHTTPRequest( HTTPRequestHandle hRequest, SteamAPICall_t *pCallHandle )
+Steam_HTTP::~Steam_HTTP()
 {
-    PRINT_DEBUG("%u %p", hRequest, pCallHandle);
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (!multi) return;
+    for (auto &request : requests) if (request.easy) curl_multi_remove_handle(multi, request.easy.get());
+    curl_multi_cleanup(multi);
+}
 
-    Steam_Http_Request *request = get_request(hRequest);
-    if (!request) {
+bool Steam_HTTP::start_request(Steam_Http_Request &request)
+{
+    if (!multi) multi = curl_multi_init();
+    request.easy.reset(curl_easy_init());
+    auto easy = request.easy.get();
+    auto method = method_name(request.request_method);
+    if (!multi || !easy || !method) return false;
+
+    std::string params;
+    for (const auto &pair : request.get_or_post_params) {
+        std::unique_ptr<char, decltype(&curl_free)> key(curl_easy_escape(easy, pair.first.c_str(), 0), curl_free);
+        std::unique_ptr<char, decltype(&curl_free)> value(curl_easy_escape(easy, pair.second.c_str(), 0), curl_free);
+        if (!key || !value) return false;
+        if (!params.empty()) params += '&';
+        params += key.get();
+        params += '=';
+        params += value.get();
+    }
+    auto url = request.url.substr(0, request.url.find('#'));
+    if (!params.empty()) {
+        if (request.request_method == k_EHTTPMethodPOST) request.post_raw = std::move(params);
+        else {
+            url += url.find('?') == std::string::npos ? '?' : '&';
+            url += params;
+        }
+    }
+    for (const auto &header : request.headers) {
+        auto line = header.first + ": " + header.second;
+        auto next = curl_slist_append(request.outgoing.get(), line.c_str());
+        if (!next) return false;
+        request.outgoing.release();
+        request.outgoing.reset(next);
+    }
+
+    auto set = [easy](CURLoption option, auto value) { return curl_easy_setopt(easy, option, value) == CURLE_OK; };
+    if (!set(CURLOPT_URL, url.c_str()) || !set(CURLOPT_PRIVATE, &request) ||
+        !set(CURLOPT_PROTOCOLS_STR, "http,https") || !set(CURLOPT_REDIR_PROTOCOLS_STR, "https") ||
+        !set(CURLOPT_FOLLOWLOCATION, 1L) || !set(CURLOPT_MAXREDIRS, 5L) ||
+        !set(CURLOPT_SSL_VERIFYPEER, 1L) || !set(CURLOPT_SSL_VERIFYHOST, 2L) ||
+        !set(CURLOPT_HTTPHEADER, request.outgoing.get()) || !set(CURLOPT_NOSIGNAL, 1L) ||
+        !set(CURLOPT_TIMEOUT_MS, request.timeout_ms) || !set(CURLOPT_LOW_SPEED_LIMIT, 1L) ||
+        !set(CURLOPT_LOW_SPEED_TIME, request.timeout_sec) || !set(CURLOPT_CONNECTTIMEOUT, request.timeout_sec) ||
+        !set(CURLOPT_HEADERFUNCTION, receive_header) || !set(CURLOPT_HEADERDATA, &request) ||
+        !set(CURLOPT_WRITEFUNCTION, receive_body) || !set(CURLOPT_WRITEDATA, &request)) return false;
+#ifdef _WIN32
+    const auto *ssl = curl_version_info(CURLVERSION_NOW)->ssl_version;
+    if (ssl && std::string_view(ssl).find("mbedTLS") != std::string_view::npos) {
+        static auto roots = windows_roots();
+        curl_blob blob{roots.data(), roots.size(), CURL_BLOB_NOCOPY};
+        if (roots.empty() || !set(CURLOPT_CAINFO_BLOB, &blob)) return false;
+    }
+#endif
+    if (request.request_method == k_EHTTPMethodHEAD && !set(CURLOPT_NOBODY, 1L)) return false;
+    if (request.request_method == k_EHTTPMethodPOST || request.request_method == k_EHTTPMethodPUT ||
+        request.request_method == k_EHTTPMethodPATCH) {
+        if (!set(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(request.post_raw.size())) ||
+            !set(CURLOPT_POSTFIELDS, request.post_raw.c_str())) return false;
+    }
+    if (request.request_method != k_EHTTPMethodGET && request.request_method != k_EHTTPMethodHEAD &&
+        request.request_method != k_EHTTPMethodPOST && !set(CURLOPT_CUSTOMREQUEST, method)) return false;
+    return curl_multi_add_handle(multi, easy) == CURLM_OK;
+}
+
+void Steam_HTTP::complete(Steam_Http_Request &request, bool success, long status)
+{
+    HTTPRequestCompleted_t data{};
+    data.m_hRequest = request.handle;
+    data.m_ulContextValue = request.context_value;
+    data.m_bRequestSuccessful = success;
+    data.m_eStatusCode = static_cast<EHTTPStatusCode>(status);
+    data.m_unBodySize = static_cast<uint32>(request.response.size());
+    if (request.streaming && success) {
+        HTTPRequestHeadersReceived_t headers{};
+        headers.m_hRequest = request.handle;
+        headers.m_ulContextValue = request.context_value;
+        callbacks->addCBResult(headers.k_iCallback, &headers, sizeof(headers));
+        if (data.m_unBodySize) {
+            HTTPRequestDataReceived_t chunk{};
+            chunk.m_hRequest = request.handle;
+            chunk.m_ulContextValue = request.context_value;
+            chunk.m_cBytesReceived = data.m_unBodySize;
+            callbacks->addCBResult(chunk.k_iCallback, &chunk, sizeof(chunk));
+        }
+    }
+    callback_results->addCallResult(request.call_id, data.k_iCallback, &data, sizeof(data));
+    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+}
+
+// Called under global_mutex by Steam_Client. Stable list nodes own all libcurl buffers.
+void Steam_HTTP::RunCallbacks()
+{
+    if (!multi) return;
+    int running = 0;
+    if (curl_multi_perform(multi, &running) != CURLM_OK) {
+        for (auto &request : requests) {
+            if (!request.easy) continue;
+            curl_multi_remove_handle(multi, request.easy.get());
+            request.easy.reset();
+            diagnose(&request, "multi-error");
+            complete(request, false, 0);
+        }
+        curl_multi_cleanup(multi);
+        multi = nullptr;
+        return;
+    }
+    int left = 0;
+    while (auto msg = curl_multi_info_read(multi, &left)) {
+        if (msg->msg != CURLMSG_DONE) continue;
+        Steam_Http_Request *request = nullptr;
+        long status = 0;
+        auto result = msg->data.result;
+        curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &request);
+        curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &status);
+        curl_multi_remove_handle(multi, msg->easy_handle);
+        if (settings->steamhttp_diagnostics) {
+            char *effective = nullptr;
+            if (curl_easy_getinfo(request->easy.get(), CURLINFO_EFFECTIVE_URL, &effective) == CURLE_OK && effective)
+                request->url = effective;
+        }
+        request->easy.reset();
+        request->outgoing.reset();
+        request->timed_out = result == CURLE_OPERATION_TIMEDOUT;
+        if (result != CURLE_OK) {
+            request->response.clear();
+            request->response_headers.clear();
+        }
+        diagnose(request, "network", status, result);
+        complete(*request, result == CURLE_OK && status != 0, status);
+    }
+}
+
+bool Steam_HTTP::SendHTTPRequest(HTTPRequestHandle hRequest, SteamAPICall_t *pCallHandle)
+{
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    auto request = get_request(hRequest);
+    if (!request || request->sent) return false;
+    bool web = request->protocol == Steam_Http_Request::Protocol_t::Web;
+    bool online = web && !settings->disable_networking && (settings->steamhttp_live_requests ||
+        (settings->download_steamhttp_requests && request->response.empty()));
+    if (online && !start_request(*request)) {
+        request->easy.reset();
+        request->outgoing.reset();
+        diagnose(request, "setup-error");
         return false;
     }
-
-    switch (request->protocol)
-    {
-    case Steam_Http_Request::Protocol_t::Web: {
-        bool bad_local_file = request->response.empty() && !request->target_filepath.empty(); // we need the filepath since we want to save the response to that file
-        bool internet_allowed = !settings->disable_networking && settings->download_steamhttp_requests;
-        if (bad_local_file && internet_allowed) {
-            auto call_res_id = callback_results->reserveCallResult();
-            if (pCallHandle) *pCallHandle = call_res_id;
-
-            std::thread(&Steam_HTTP::online_http_request, this, request, call_res_id).detach();
-        } else {
-            struct HTTPRequestCompleted_t data{};
-            data.m_hRequest = request->handle;
-            data.m_ulContextValue = request->context_value;
-            data.m_unBodySize = static_cast<uint32>(request->response.size());
-            if (request->response.empty() && !settings->force_steamhttp_success) {
-                data.m_bRequestSuccessful = false;
-                data.m_eStatusCode = k_EHTTPStatusCode404NotFound;
-            } else {
-                data.m_bRequestSuccessful = true;
-                data.m_eStatusCode = k_EHTTPStatusCode200OK;
-            }
-
-            auto callres = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data), 0.1);
-            if (pCallHandle) *pCallHandle = callres;
-            
-            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.1);
-        }
+    request->sent = true;
+    request->call_id = callback_results->reserveCallResult();
+    if (pCallHandle) *pCallHandle = request->call_id;
+    if (online) {
+        diagnose(request, "send");
+    } else {
+        bool forbidden = !web && request->target_filepath.empty();
+        bool success = !forbidden && (!request->response.empty() || settings->force_steamhttp_success);
+        long status = forbidden ? 403 : success ? 200 : 404;
+        diagnose(request, !web ? "file" : !request->response.empty() ? "cache" :
+            settings->disable_networking ? "network-disabled" : "download-disabled", status);
+        complete(*request, success, status);
     }
-    break;
-    
-    case Steam_Http_Request::Protocol_t::File: {
-        struct HTTPRequestCompleted_t data{};
-        data.m_hRequest = request->handle;
-        data.m_ulContextValue = request->context_value;
-        data.m_unBodySize = static_cast<uint32>(request->response.size());
-        if (request->target_filepath.empty()) { // malformed filepath
-            data.m_bRequestSuccessful = false;
-            data.m_eStatusCode = k_EHTTPStatusCode403Forbidden;
-        } else if (request->response.empty() && !settings->force_steamhttp_success) {
-            data.m_bRequestSuccessful = false;
-            data.m_eStatusCode = k_EHTTPStatusCode404NotFound;
-        } else {
-            data.m_bRequestSuccessful = true;
-            data.m_eStatusCode = k_EHTTPStatusCode200OK;
-        }
-
-        auto callres = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data), 0.03);
-        if (pCallHandle) *pCallHandle = callres;
-        
-        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.03);
-    }
-    break;
-    
-    default: {
-        PRINT_DEBUG("[X] unhandled protocol type <%i>", (int)request->protocol);
-        struct HTTPRequestCompleted_t data{};
-        data.m_hRequest = request->handle;
-        data.m_ulContextValue = request->context_value;
-        data.m_unBodySize = 0;
-        data.m_bRequestSuccessful = false;
-        data.m_eStatusCode = k_EHTTPStatusCode501NotImplemented;
-
-        auto callres = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data), 0.05);
-        if (pCallHandle) *pCallHandle = callres;
-        
-        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.05);
-    }
-    break;
-    }
-
     return true;
 }
-
 
 // Sends the HTTP request, will return false on a bad handle, otherwise use SteamCallHandle to wait on
 // asynchronous response via callback for completion, and listen for HTTPRequestHeadersReceived_t and 
 // HTTPRequestDataReceived_t callbacks while streaming.
 bool Steam_HTTP::SendHTTPRequestAndStreamResponse( HTTPRequestHandle hRequest, SteamAPICall_t *pCallHandle )
 {
-    // TODO this function triggers 3 callbacks:
-    // https://partner.steamgames.com/doc/api/ISteamHTTP#SendHTTPRequestAndStreamResponse
-    // Triggers a HTTPRequestDataReceived_t callback.
-    // Triggers a HTTPRequestHeadersReceived_t callback.
-    // Triggers a HTTPRequestCompleted_t callback. 
-    PRINT_DEBUG_TODO();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-
+    auto request = get_request(hRequest);
+    if (!request || request->sent) return false;
+    request->streaming = true;
     return SendHTTPRequest(hRequest, pCallHandle);
 }
 
@@ -613,7 +590,7 @@ bool Steam_HTTP::PrioritizeHTTPRequest( HTTPRequestHandle hRequest )
 // GetHTTPResponseHeaderValue.
 bool Steam_HTTP::GetHTTPResponseHeaderSize( HTTPRequestHandle hRequest, const char *pchHeaderName, uint32 *unResponseHeaderSize )
 {
-    PRINT_DEBUG("'%s'", pchHeaderName);
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     if (unResponseHeaderSize) *unResponseHeaderSize = 0;
@@ -624,8 +601,8 @@ bool Steam_HTTP::GetHTTPResponseHeaderSize( HTTPRequestHandle hRequest, const ch
     if (!request) {
         return false;
     }
-    const auto hdr = request->headers.find(pchHeaderName);
-    if (request->headers.end() == hdr) return false;
+    const auto hdr = request->response_headers.find(ascii_lower(pchHeaderName));
+    if (request->response_headers.end() == hdr) return false;
 
     if (unResponseHeaderSize) *unResponseHeaderSize = (uint32)hdr->second.size();
     return true;
@@ -637,7 +614,7 @@ bool Steam_HTTP::GetHTTPResponseHeaderSize( HTTPRequestHandle hRequest, const ch
 // BGetHTTPResponseHeaderSize to check for the presence of the header and to find out the size buffer needed.
 bool Steam_HTTP::GetHTTPResponseHeaderValue( HTTPRequestHandle hRequest, const char *pchHeaderName, uint8 *pHeaderValueBuffer, uint32 unBufferSize )
 {
-    PRINT_DEBUG("'%s' [%u]", pchHeaderName, unBufferSize);
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     if (!pchHeaderName) return false;
@@ -646,8 +623,8 @@ bool Steam_HTTP::GetHTTPResponseHeaderValue( HTTPRequestHandle hRequest, const c
     if (!request) {
         return false;
     }
-    const auto hdr = request->headers.find(pchHeaderName);
-    if (request->headers.end() == hdr) return false;
+    const auto hdr = request->response_headers.find(ascii_lower(pchHeaderName));
+    if (request->response_headers.end() == hdr) return false;
     PRINT_DEBUG("  required header buffer size = %zu", hdr->second.size());
 
     if (unBufferSize < hdr->second.size()) return false;
@@ -713,7 +690,8 @@ bool Steam_HTTP::GetHTTPStreamingResponseBodyData( HTTPRequestHandle hRequest, u
         return false;
     }
 
-    if (pBodyDataBuffer && cOffset <= request->response.size()) {
+    if (request->streaming && pBodyDataBuffer && cOffset <= request->response.size() &&
+        unBufferSize <= request->response.size() - cOffset) {
         memset(pBodyDataBuffer, 0, unBufferSize);
         request->response.copy((char *)pBodyDataBuffer, unBufferSize, cOffset);
         return true;
@@ -732,7 +710,11 @@ bool Steam_HTTP::ReleaseHTTPRequest( HTTPRequestHandle hRequest )
     auto c = std::begin(requests);
     while (c != std::end(requests)) {
         if (c->handle == hRequest) {
-            c = requests.erase(c);
+            if (c->easy) {
+                curl_multi_remove_handle(multi, c->easy.get());
+                diagnose(&*c, "cancel");
+            }
+            requests.erase(c);
             return true;
         } else {
             ++c;
@@ -757,7 +739,7 @@ bool Steam_HTTP::GetHTTPDownloadProgressPct( HTTPRequestHandle hRequest, float *
     if (!request) {
         return false;
     }
-    if (pflPercentOut) *pflPercentOut = 100.0f;
+    if (pflPercentOut && request->sent && !request->easy) *pflPercentOut = 100.0f;
     return true;
 }
 
@@ -767,11 +749,11 @@ bool Steam_HTTP::GetHTTPDownloadProgressPct( HTTPRequestHandle hRequest, float *
 // parameter will set the content-type header for the request so the server may know how to interpret the body.
 bool Steam_HTTP::SetHTTPRequestRawPostBody( HTTPRequestHandle hRequest, const char *pchContentType, uint8 *pubBody, uint32 unBodyLen )
 {
-    PRINT_DEBUG("%u '%s'", hRequest, pchContentType);
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
     Steam_Http_Request *request = get_request(hRequest);
-    if (!request) {
+    if (!request || request->sent) {
         return false;
     }
 
@@ -782,7 +764,10 @@ bool Steam_HTTP::SetHTTPRequestRawPostBody( HTTPRequestHandle hRequest, const ch
     }
     if (request->get_or_post_params.size()) return false;
 
-    request->post_raw = std::string((char *)pubBody, unBodyLen);
+    if (!pchContentType || strpbrk(pchContentType, "\r\n") || (!pubBody && unBodyLen)) return false;
+    request->raw_body_set = true;
+    request->headers["content-type"] = pchContentType;
+    request->post_raw.assign(pubBody ? reinterpret_cast<const char *>(pubBody) : "", unBodyLen);
     return true;
 }
 
@@ -838,18 +823,19 @@ bool Steam_HTTP::SetHTTPRequestCookieContainer( HTTPRequestHandle hRequest, HTTP
 // Set the extra user agent info for a request, this doesn't clobber the normal user agent, it just adds the extra info on the end
 bool Steam_HTTP::SetHTTPRequestUserAgentInfo( HTTPRequestHandle hRequest, const char *pchUserAgentInfo )
 {
-    PRINT_DEBUG("%u '%s'", hRequest, pchUserAgentInfo);
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
     Steam_Http_Request *request = get_request(hRequest);
-    if (!request) {
+    if (!request || request->sent) {
         return false;
     }
 
+    if (pchUserAgentInfo && strpbrk(pchUserAgentInfo, "\r\n")) return false;
     if (!pchUserAgentInfo || !pchUserAgentInfo[0]) {
-        request->headers["User-Agent"] = Steam_Http_Request::STEAM_DEFAULT_USER_AGENT;
+        request->headers["user-agent"] = Steam_Http_Request::STEAM_DEFAULT_USER_AGENT;
     } else {
-        request->headers["User-Agent"] += std::string(" ") + pchUserAgentInfo;
+        request->headers["user-agent"] += std::string(" ") + pchUserAgentInfo;
     }
     return true;
 }
@@ -862,11 +848,12 @@ bool Steam_HTTP::SetHTTPRequestRequiresVerifiedCertificate( HTTPRequestHandle hR
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
     Steam_Http_Request *request = get_request(hRequest);
-    if (!request) {
+    if (!request || request->sent) {
         return false;
     }
 
-    request->requires_valid_ssl = bRequireVerifiedCertificate;
+    // The transport always validates HTTPS, even if the caller permits weaker checks.
+    (void)bRequireVerifiedCertificate;
     return true;
 }
 
@@ -879,11 +866,11 @@ bool Steam_HTTP::SetHTTPRequestAbsoluteTimeoutMS( HTTPRequestHandle hRequest, ui
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
     Steam_Http_Request *request = get_request(hRequest);
-    if (!request) {
+    if (!request || request->sent) {
         return false;
     }
 
-    request->timeout_sec = (uint64)(unMilliseconds / 1000.0);
+    request->timeout_ms = static_cast<long>((std::min<uint64>)(unMilliseconds, LONG_MAX));
     return true;
 }
 
@@ -899,6 +886,6 @@ bool Steam_HTTP::GetHTTPRequestWasTimedOut( HTTPRequestHandle hRequest, bool *pb
         return false;
     }
 
-    if (pbWasTimedOut) *pbWasTimedOut = false;
+    if (pbWasTimedOut) *pbWasTimedOut = request->timed_out;
     return true;
 }

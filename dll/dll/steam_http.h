@@ -20,6 +20,8 @@
 
 #include "base.h"
 #include <curl/curl.h>
+#include <list>
+#include <memory>
 
 
 struct Steam_Http_Request {
@@ -31,17 +33,25 @@ struct Steam_Http_Request {
 	HTTPRequestHandle handle{};
 	EHTTPMethod request_method{};
 	std::string url{};
-	uint64 timeout_sec = 60;
-	bool requires_valid_ssl = false;
+	long timeout_sec = 60;
+	long timeout_ms = 0;
+	bool sent = false;
+	bool streaming = false;
+	bool timed_out = false;
+	SteamAPICall_t call_id{};
+	std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> easy{nullptr, curl_easy_cleanup};
+	std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> outgoing{nullptr, curl_slist_free_all};
+	std::map<std::string, std::string> response_headers{};
+	bool raw_body_set = false;
 	Protocol_t protocol = Protocol_t::Web;
 
 	constexpr const static char STEAM_DEFAULT_USER_AGENT[] = "Valve/Steam HTTP Client 1.0";
 	// check Steam_HTTP::SetHTTPRequestHeaderValue() and make sure to bypass the ones that should be reserved
 	std::map<std::string, std::string> headers{
-		{ "User-Agent", STEAM_DEFAULT_USER_AGENT },
-		{ "Cache-Control", "max-age=0" },
-		{ "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7" },
-		{ "Upgrade-Insecure-Requests", "1" },
+		{ "user-agent", STEAM_DEFAULT_USER_AGENT },
+		{ "cache-control", "max-age=0" },
+		{ "accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7" },
+		{ "upgrade-insecure-requests", "1" },
 	};
 
 	// GET or POST parameter value of the request
@@ -50,7 +60,7 @@ struct Steam_Http_Request {
 
 	uint64 context_value{};
 
-	// target local filepath to save
+	// local fixture or file: URL
 	std::string target_filepath{};
 
 	// TODO
@@ -70,16 +80,21 @@ public ISteamHTTP
     class SteamCallResults *callback_results{};
     class SteamCallBacks *callbacks{};
 
-	std::vector<Steam_Http_Request> requests{};
+	std::list<Steam_Http_Request> requests{};
 
 	Steam_Http_Request *get_request(HTTPRequestHandle hRequest);
-	void online_http_request(Steam_Http_Request *request, SteamAPICall_t call_res_id);
+	CURLM *multi{};
+	bool start_request(Steam_Http_Request &request);
+	void complete(Steam_Http_Request &request, bool success, long status);
+	void diagnose(const Steam_Http_Request *request, const char *source, long status = 0, int error = 0);
 
 	void create_http_request_web( struct Steam_Http_Request &request, unsigned url_index );
 	void create_http_request_file( struct Steam_Http_Request &request, unsigned file_index  );
 
 
 public:
+	~Steam_HTTP();
+	void RunCallbacks();
 	Steam_HTTP(class Settings *settings, class Networking *network, class SteamCallResults *callback_results, class SteamCallBacks *callbacks);
 
 	// Initializes a new HTTP request, returning a handle to use in further operations on it.  Requires

@@ -1921,6 +1921,10 @@ static void parse_simple_features(class Settings *settings_client, class Setting
     settings_client->disable_lobby_creation = ini.GetBoolValue("main::connectivity", "disable_lobby_creation", settings_client->disable_lobby_creation);
     settings_server->disable_lobby_creation = ini.GetBoolValue("main::connectivity", "disable_lobby_creation", settings_server->disable_lobby_creation);
 
+    settings_client->steamhttp_live_requests = settings_server->steamhttp_live_requests =
+        ini.GetBoolValue("main::connectivity", "steamhttp_live_requests", false);
+    settings_client->steamhttp_diagnostics = settings_server->steamhttp_diagnostics =
+        ini.GetBoolValue("main::connectivity", "steamhttp_diagnostics", false);
     settings_client->download_steamhttp_requests = ini.GetBoolValue("main::connectivity", "download_steamhttp_requests", settings_client->download_steamhttp_requests);
     settings_server->download_steamhttp_requests = ini.GetBoolValue("main::connectivity", "download_steamhttp_requests", settings_server->download_steamhttp_requests);
 
