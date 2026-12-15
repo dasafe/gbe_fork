@@ -1834,22 +1834,32 @@ static void bake_vr_font(VRFont &output, ImFontConfig config, const std::string 
 {
     ImFontAtlas atlas;
 #if IMGUI_VERSION_NUM >= 19200
-    // Select the format before adding any fonts. Switching it during
-    // Build() invalidates the atlas builder in ImGui 1.92.0.
+    // Choose the alpha format before the first font initializes the atlas.
     atlas.TexDesiredFormat = ImTextureFormat_Alpha8;
 #endif
     auto *font = add_achievement_font(atlas, config, 16.0f, path, {});
     if (!font) return;
+#if IMGUI_VERSION_NUM >= 19200
+    auto *baked = font->GetFontBaked(16.0f);
+    if (!baked) return;
+    // ImGui 1.92 rasterizes on demand. Load every requested glyph before
+    // taking pixel pointers or UVs, since the texture can grow during lookup.
+    const auto *ranges = config.GlyphRanges ? config.GlyphRanges : atlas.GetGlyphRangesDefault();
+    for (; ranges[0]; ranges += 2) {
+        for (unsigned int c = ranges[0]; c <= ranges[1]; ++c)
+            baked->FindGlyph(static_cast<ImWchar>(c));
+    }
+    const auto *texture = atlas.TexData;
+    if (!texture || !texture->Pixels || texture->Format != ImTextureFormat_Alpha8) return;
+    const auto *pixels = texture->Pixels;
+    const int width = texture->Width, height = texture->Height;
+#else
     unsigned char *pixels = nullptr;
     int width = 0, height = 0;
     atlas.GetTexDataAsAlpha8(&pixels, &width, &height);
     if (!pixels) return;
-#if IMGUI_VERSION_NUM >= 19200
-    auto *baked = font->GetFontBaked(16.0f);
-#else
     auto *baked = font;
 #endif
-    if (!baked) return;
     for (const auto &g : baked->Glyphs) {
         const int x = int(g.U0 * width + 0.5f);
         const int y = int(g.V0 * height + 0.5f);
