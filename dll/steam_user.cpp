@@ -20,6 +20,9 @@
 #include "dll/appticket.h"
 #include "dll/base64.h"
 #include "dll/dll.h"
+#ifdef _WIN64
+#include "dll/eos_diagnostics.h"
+#endif
 
 Steam_User::Steam_User(Settings *settings, Local_Storage *local_storage, class Networking *network, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, bool is_server)
 {
@@ -675,6 +678,10 @@ HAuthTicket Steam_User::GetAuthSessionTicket( void *pTicket, int cbMaxTicket, ui
 HAuthTicket Steam_User::GetAuthTicketForWebApi( const char *pchIdentity )
 {
     PRINT_DEBUG_ENTRY();
+#ifdef _WIN64
+    // Register the SDK logger on the requesting thread, before ticket delivery.
+    if (!is_server) eos_diagnostics::begin(settings->net_diag);
+#endif
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     const auto ticket = auth_manager->getWebApiTicket(pchIdentity);

@@ -42,6 +42,7 @@ class NetworkDiagnostics {
     std::map<std::string_view, Poll> polls;
     std::filesystem::path root;
     uint32_t app{};
+    uint32_t eos_app{};
     bool server{};
 
     template<class Writer>
@@ -73,14 +74,22 @@ class NetworkDiagnostics {
 
 public:
     // Configured once before the SDK interfaces and background worker start.
-    void configure(const std::string &save_path, uint32_t id, bool is_server)
+    void configure(const std::string &save_path, uint32_t id, bool is_server, uint32_t eos_id = 0)
     {
         root = std::filesystem::u8path(save_path);
         app = id;
         server = is_server;
+        eos_app = is_server ? 0 : eos_id;
     }
 
     bool enabled() const { return !root.empty(); }
+
+    bool eos_enabled() const
+    {
+        if (!enabled() || !eos_app) return false;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        return app == eos_app;
+    }
 
     void set_app(uint32_t id)
     {

@@ -19,6 +19,9 @@
 #include "dll/settings_parser.h"
 #include "dll/dll.h"
 #include <optional>
+#ifdef _WIN64
+#include "dll/eos_diagnostics.h"
+#endif
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -45,6 +48,9 @@ void Steam_Client::sample_web_activity()
 {
     auto &diag = settings_client->net_diag;
     if (!diag.enabled()) return;
+#ifdef _WIN64
+    eos_diagnostics::flush(diag);
+#endif
 
     const bool detail = diag.observing_web_ticket() || settings_server->net_diag.observing_web_ticket();
     const auto sample = ProcessWebActivity::sample(detail);
@@ -117,10 +123,16 @@ Steam_Client::Steam_Client()
     PRINT_DEBUG("start ----------");
     uint32 appid = create_localstorage_settings(&settings_client, &settings_server, &local_storage);
     local_storage->update_save_filenames(Local_Storage::remote_storage_folder);
+#ifdef _WIN64
+    const bool eos_enabled = settings_client->net_diag.eos_enabled();
+#endif
     settings_client->net_diag.write("session", [&](std::ostream &out) {
         out << " trace_version=2 offline=" << settings_client->is_offline()
             << " disable_lan_only=" << settings_disable_lan_only()
             << " disable_networking=" << settings_client->disable_networking;
+#ifdef _WIN64
+        out << " eos_diagnostics=" << eos_enabled;
+#endif
 #if defined(EMU_EXPERIMENTAL_BUILD) && defined(__WINDOWS__)
         out << " lan_filter=" << lan_filter_diagnostics.attached
             << " commit_error=" << lan_filter_diagnostics.commit_error;
@@ -263,6 +275,9 @@ Steam_Client::~Steam_Client()
 
     // background thread first to avoid unwanted racing
     DEL_INST(background_thread);
+#ifdef _WIN64
+    eos_diagnostics::flush(settings_client->net_diag, eos_diagnostics::Window::close);
+#endif
 
     // ----------------------------------
     // destroy everything else in reverse

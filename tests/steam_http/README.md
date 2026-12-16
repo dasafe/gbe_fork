@@ -45,8 +45,45 @@ those connections. Totals can fall when a connection closes. `measured=0`
 means there is no byte evidence. The emulator does not enable OS tracing.
 No TCP sample can establish the HTTP status of an encrypted third-party request.
 
+## Epic Online Services on Windows x64
+
+For a single test game, set `steamhttp_diagnostics=1` and
+`eos_diagnostics_appid=<numeric AppID>` under `[main::connectivity]`.
+Restart and trigger the feature once. Allow ten seconds for the summary.
+Set the AppID option back to `0` and restart when done.
+
+This opt-in uses the [EOS SDK logging interface](https://dev.epicgames.com/docs/epic-online-services/eos-fundamentals/logging-interface/logging-guide/enable-eos-logging).
+It replaces the process-wide log callback and changes Core, Auth and Connect
+log levels for the session. An existing logger may stop receiving messages.
+The emulator module stays mapped until process exit so the callback remains
+valid. The SDK must already be loaded when the client requests a Web API
+ticket. The diagnostic never initializes EOS or alters login responses.
+
+Look for `source=eos` in the same log.
+
+* `stage=register` reports the status of setting up logging. Zero means
+  setup succeeded for that field. A value of -1 means the call was skipped.
+  `sdk_not_loaded`, `exports_missing` and `owner_unavailable` prevent collection.
+* `stage=begin` opens a ten-second window. A subsequent ticket starts a new
+  window. `after_ms` is measured at callback time. File timestamps reflect
+  the later write by the worker.
+* `stage=event` includes only recognized fields such as the HTTP status, numeric
+  backend error and a known error suffix. `mentions` and `mentions_steam`
+  indicate text matches in an SDK message. The SDK can log background work
+  in the same window. No login callback or HTTP response body is captured.
+* `stage=end` counts all messages received in the window, including filtered
+  ones. `dropped` counts events lost when the 64-entry buffer filled.
+  No messages, a cancellation or an HTTP 400 alone cannot establish that a
+  particular ticket was rejected. Check for an explicit token validation
+  error on the relevant authentication operation.
+
 ## Local checks
 
 Run `python tests/steam_http/run.py` with Python 3, OpenSSL, a C++17 compiler
 and libcurl development files. The harness uses local HTTP and HTTPS servers,
 the real SteamHTTP and callback implementations, and stand-ins for storage and the game.
+
+For the standalone EOS checks, compile `tests/steam_http/eos.cpp` on Win64
+with C++17 and the repository's `dll` directory on the include path. Run
+the executable in an empty scratch directory. The checks use synthetic
+messages and require neither an EOS installation nor network access.

@@ -2251,7 +2251,8 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
 
     parse_simple_features(settings_client, settings_server);
     if (ini.GetBoolValue("main::connectivity", "steamhttp_diagnostics", false)) {
-        settings_client->net_diag.configure(save_path, appid, false);
+        const auto eos_id = ini.GetLongValue("main::connectivity", "eos_diagnostics_appid", 0);
+        settings_client->net_diag.configure(save_path, appid, false, eos_id > 0 ? static_cast<uint32>(eos_id) : 0);
         settings_server->net_diag.configure(save_path, appid, true);
     }
     parse_stats_features(settings_client, settings_server);
