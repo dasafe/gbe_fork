@@ -1,11 +1,13 @@
 #pragma once
 // Stand-ins for storage and callbacks. The SDK interfaces and HTTP implementation are real.
 #ifdef _WIN32
+#include "process_web_activity.h"
 #include <windows.h>
 #else
 #include <strings.h>
 #define _stricmp strcasecmp
 #endif
+#include "network_diagnostics.h"
 #include <cstring>
 #include <algorithm>
 #include <mutex>
@@ -25,7 +27,7 @@
 std::recursive_mutex global_mutex;
 struct Settings {
     bool steamhttp_live_requests = true;
-    bool steamhttp_diagnostics = true;
+    NetworkDiagnostics net_diag;
     bool download_steamhttp_requests = false;
     bool disable_networking = false;
     bool force_steamhttp_success = false;

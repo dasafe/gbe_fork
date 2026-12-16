@@ -10,6 +10,25 @@ int main(int argc, char **argv)
     assert(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
     {
         Settings settings;
+        assert(settings.net_diag.result("disabled_event", 42) == 42);
+        assert(!std::filesystem::exists("123/steamhttp.log"));
+        settings.net_diag.configure(".", 123, false);
+        assert(settings.net_diag.result("BLoggedOn", true));
+        for (int i = 0; i < 32; ++i) assert(settings.net_diag.result("BLoggedOn", true));
+        assert(!settings.net_diag.result("BLoggedOn", false));
+        NetworkDiagnostics server;
+        server.configure(".", 123, true);
+        for (int i = 0; i < 2; ++i) server.result("ticket_request", true, false);
+#ifdef _WIN32
+        ProcessWebActivity counts;
+        counts.observe(MIB_TCP_STATE_SYN_SENT, 443);
+        counts.observe(MIB_TCP_STATE_ESTAB, 80);
+        counts.observe(MIB_TCP_STATE_LISTEN, 443);
+        counts.observe(MIB_TCP_STATE_ESTAB, 47584);
+        assert(counts.connecting == 1 && counts.established == 1);
+        auto sample = ProcessWebActivity::sample();
+        std::cout << "TCP sample errors: IPv4=" << sample.ipv4_error << " IPv6=" << sample.ipv6_error << '\n';
+#endif
         SteamCallResults calls;
         SteamCallBacks callbacks;
         Steam_HTTP http(&settings, nullptr, &calls, &callbacks);

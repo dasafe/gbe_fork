@@ -20,6 +20,7 @@
 
 #include "base.h"
 #include "vr_config.h"
+#include "network_diagnostics.h"
 
 struct IP_PORT;
 
@@ -282,7 +283,7 @@ public:
     //steamhttp external download support
     bool download_steamhttp_requests = false;
     bool steamhttp_live_requests = false;
-    bool steamhttp_diagnostics = false;
+    NetworkDiagnostics net_diag;
     bool force_steamhttp_success = false;
     
     // use new app_ticket auth instead of old one

@@ -1433,7 +1433,7 @@ ESteamNetworkingAvailability Steam_Networking_Sockets::InitAuthentication()
     data.m_eAvail = k_ESteamNetworkingAvailability_Current;
     memcpy(data.m_debugMsg, "OK", 3);
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-    return k_ESteamNetworkingAvailability_Current;
+    return settings->net_diag.result(__func__, k_ESteamNetworkingAvailability_Current);
 }
 
 /// Query our readiness to participate in authenticated communications.  A
@@ -1453,7 +1453,7 @@ ESteamNetworkingAvailability Steam_Networking_Sockets::GetAuthenticationStatus( 
         pDetails->m_eAvail = k_ESteamNetworkingAvailability_Current;
         memcpy(pDetails->m_debugMsg, "OK", 3);
     }
-    return k_ESteamNetworkingAvailability_Current;
+    return settings->net_diag.result(__func__, k_ESteamNetworkingAvailability_Current);
 }
 
 /// Create a new poll group.

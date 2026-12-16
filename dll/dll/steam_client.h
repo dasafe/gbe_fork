@@ -19,6 +19,8 @@
 #define __INCLUDED_STEAM_CLIENT_H__
 
 #include "base.h"
+#include <optional>
+#include "process_web_activity.h"
 #include "appticket.h"
 #include "steam_user.h"
 #include "steam_friends.h"
@@ -121,6 +123,11 @@ private:
 
     common_helpers::KillableWorker *background_thread{};
     void background_thread_proc();
+#ifdef _WIN32
+    std::optional<ProcessWebActivity> last_web_activity;
+    std::chrono::steady_clock::time_point last_web_report{};
+    void sample_web_activity();
+#endif
 
     std::map<CCallbackBase *, CCallBackWrapper> old_callbacks_map;
 

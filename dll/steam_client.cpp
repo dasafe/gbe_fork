@@ -40,8 +40,43 @@ static bool is_game_focused()
 #endif
 }
 
+#ifdef _WIN32
+void Steam_Client::sample_web_activity()
+{
+    auto &diag = settings_client->net_diag;
+    if (!diag.enabled()) return;
+
+    const auto sample = ProcessWebActivity::sample();
+    auto now = std::chrono::steady_clock::now();
+    if (!last_web_activity || !(sample == *last_web_activity) ||
+        now - last_web_report >= std::chrono::seconds(15)) {
+        diag.write("process_tcp", [&](std::ostream &out) {
+            out << " connecting=" << sample.connecting << " established=" << sample.established
+                << " ipv4_error=" << sample.ipv4_error << " ipv6_error=" << sample.ipv6_error;
+        });
+        last_web_activity = sample;
+        last_web_report = now;
+    }
+#if defined(EMU_EXPERIMENTAL_BUILD) && defined(__WINDOWS__)
+    auto &filter = lan_filter_diagnostics;
+    if (filter.attached) {
+        const auto blocked_connect = filter.blocked_connect.exchange(0);
+        const auto blocked_send = filter.blocked_send.exchange(0);
+        const auto redirected_http = filter.redirected_http.exchange(0);
+        if (blocked_connect || blocked_send || redirected_http) diag.write("lan_filter", [&](std::ostream &out) {
+            out << " blocked_connect=" << blocked_connect << " blocked_send=" << blocked_send
+                << " redirected_http=" << redirected_http;
+        });
+    }
+#endif
+}
+#endif
+
 void Steam_Client::background_thread_proc()
 {
+#ifdef _WIN32
+    sample_web_activity();
+#endif
     auto now_ms = (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 
     // if our time exceeds last run time of callbacks and it wasn't processing already
@@ -76,6 +111,17 @@ Steam_Client::Steam_Client()
     PRINT_DEBUG("start ----------");
     uint32 appid = create_localstorage_settings(&settings_client, &settings_server, &local_storage);
     local_storage->update_save_filenames(Local_Storage::remote_storage_folder);
+    settings_client->net_diag.write("session", [&](std::ostream &out) {
+        out << " offline=" << settings_client->is_offline()
+            << " disable_lan_only=" << settings_disable_lan_only()
+            << " disable_networking=" << settings_client->disable_networking;
+#if defined(EMU_EXPERIMENTAL_BUILD) && defined(__WINDOWS__)
+        out << " lan_filter=" << lan_filter_diagnostics.attached
+            << " commit_error=" << lan_filter_diagnostics.commit_error;
+#else
+        out << " lan_filter=unsupported";
+#endif
+    });
 
     background_thread = new common_helpers::KillableWorker(
         [this](void *){background_thread_proc(); return false;},
@@ -292,6 +338,7 @@ void Steam_Client::userLogIn()
     callback_results_client->clear();
     network->addListenId(settings_client->get_local_steam_id());
     user_logged_in = true;
+    settings_client->net_diag.result("ClientLoggedIn", true);
 }
 
 void Steam_Client::serverInit()
@@ -307,7 +354,7 @@ bool Steam_Client::IsServerInit()
 
 bool Steam_Client::IsUserLogIn()
 {
-    return user_logged_in;
+    return settings_client->net_diag.result(__func__, user_logged_in);
 }
 
 void Steam_Client::serverShutdown()
@@ -320,6 +367,7 @@ void Steam_Client::clientShutdown()
 {
     callback_results_client->clear();
     user_logged_in = false;
+    settings_client->net_diag.result("ClientLoggedIn", false);
 }
 
 void Steam_Client::setAppID(uint32 appid)
@@ -770,6 +818,21 @@ void Steam_Client::RegisterCallback( class CCallbackBase *pCallback, int iCallba
         default:
             PRINT_DEBUG("Unknown callback base %i", base_callback);
     };
+
+    auto &diag = (isGameServer ? settings_server : settings_client)->net_diag;
+    if (diag.enabled()) {
+        const char *event = nullptr;
+        switch (iCallback) {
+        case SteamServersConnected_t::k_iCallback: event = "SteamServersConnected"; break;
+        case SteamServersDisconnected_t::k_iCallback: event = "SteamServersDisconnected"; break;
+        case SteamServerConnectFailure_t::k_iCallback: event = "SteamServerConnectFailure"; break;
+        case GetAuthSessionTicketResponse_t::k_iCallback: event = "GetAuthSessionTicketResponse"; break;
+        case GetTicketForWebApiResponse_t::k_iCallback: event = "GetTicketForWebApiResponse"; break;
+        case EncryptedAppTicketResponse_t::k_iCallback: event = "EncryptedAppTicketResponse"; break;
+        case HTTPRequestCompleted_t::k_iCallback: event = "HTTPRequestCompleted"; break;
+        }
+        if (event) diag.write("subscribe", [&](std::ostream &out) { out << " event=" << event; });
+    }
 
     if (isGameServer) {
         callbacks_server->addCallBack(iCallback, callback_to_add);

@@ -100,7 +100,7 @@ int Steam_Apps::GetAppData( AppId_t nAppID, const char *pchKey, char *pchValue, 
 bool Steam_Apps::BIsSubscribed()
 {
     PRINT_DEBUG_ENTRY();
-    return true;
+    return settings->net_diag.result(__func__, true);
 }
 
 bool Steam_Apps::BIsLowViolence()

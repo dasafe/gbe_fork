@@ -493,6 +493,7 @@ static int WINAPI Mine_SendTo( SOCKET s, const char *buf, int len, int flags, co
     if (is_lan_ip(to, tolen)) {
         return Real_SendTo( s, buf, len, flags, to, tolen );
     } else {
+        lan_filter_diagnostics.blocked_send.fetch_add(1, std::memory_order_relaxed);
         return len;
     }
 }
@@ -503,6 +504,7 @@ static int WINAPI Mine_Connect( SOCKET s, const sockaddr *addr, int namelen )
     if (is_lan_ip(addr, namelen)) {
         return Real_Connect(s, addr, namelen);
     } else {
+        lan_filter_diagnostics.blocked_connect.fetch_add(1, std::memory_order_relaxed);
         WSASetLastError(WSAECONNREFUSED);
         return SOCKET_ERROR;
     }
@@ -514,6 +516,7 @@ static int WINAPI Mine_WSAConnect( SOCKET s, const sockaddr *addr, int namelen, 
     if (is_lan_ip(addr, namelen)) {
         return Real_WSAConnect(s, addr, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
     } else {
+        lan_filter_diagnostics.blocked_connect.fetch_add(1, std::memory_order_relaxed);
         WSASetLastError(WSAECONNREFUSED);
         return SOCKET_ERROR;
     }
@@ -632,6 +635,7 @@ HINTERNET WINAPI Mine_WinHttpConnect(
     if ((InetPtonW(AF_INET, pswzServerName, &(ip4.sin_addr)) && is_lan_ip((sockaddr *)&ip4, sizeof(ip4))) || (InetPtonW(AF_INET6, pswzServerName, &(ip6.sin6_addr)) && is_lan_ip((sockaddr *)&ip6, sizeof(ip6)))) {
         return Real_WinHttpConnect(hSession, pswzServerName, nServerPort, dwReserved);
     } else {
+        lan_filter_diagnostics.redirected_http.fetch_add(1, std::memory_order_relaxed);
         return Real_WinHttpConnect(hSession, L"127.1.33.7", nServerPort, dwReserved);
     }
 }
@@ -664,7 +668,7 @@ HINTERNET WINAPI Mine_WinHttpOpenRequest(
 }
 
 
-static bool network_functions_attached = false;
+LanFilterDiagnostics lan_filter_diagnostics{};
 BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID )
 {
     switch ( dwReason ) {
@@ -686,8 +690,8 @@ BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID )
                     // DetourAttach( reinterpret_cast<PVOID*>(&Real_WinHttpOpenRequest), reinterpret_cast<PVOID>(Mine_WinHttpOpenRequest) );
                 }
     
-                DetourTransactionCommit();
-                network_functions_attached = true;
+                lan_filter_diagnostics.commit_error = DetourTransactionCommit();
+                lan_filter_diagnostics.attached = lan_filter_diagnostics.commit_error == NO_ERROR;
             }
             load_crack_dll();
             load_dlls();
@@ -695,7 +699,7 @@ BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID )
 
         case DLL_PROCESS_DETACH:
             PRINT_DEBUG("experimental DLL_PROCESS_DETACH");
-            if (network_functions_attached) {
+            if (lan_filter_diagnostics.attached) {
                 DetourTransactionBegin();
                 DetourUpdateThread( GetCurrentThread() );
                 DetourDetach( reinterpret_cast<PVOID*>(&Real_SendTo), reinterpret_cast<PVOID>(Mine_SendTo) );

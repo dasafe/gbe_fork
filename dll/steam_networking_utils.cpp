@@ -106,7 +106,7 @@ bool Steam_Networking_Utils::InitializeRelayAccess()
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     init_relay = true;
-    return relay_initialized;
+    return settings->net_diag.result(__func__, relay_initialized);
 }
 
 SteamRelayNetworkStatus_t Steam_Networking_Utils::get_network_status()
@@ -145,13 +145,14 @@ ESteamNetworkingAvailability Steam_Networking_Utils::GetRelayNetworkStatus( Stea
         *pDetails = data;
     }
 
-    return ret;
+    return settings->net_diag.result(__func__, ret);
 }
 
 float Steam_Networking_Utils::GetLocalPingLocation( SteamNetworkPingLocation_t &result )
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    settings->net_diag.result("GetLocalPingLocation.ready", relay_initialized);
     if (relay_initialized) {
         result.m_data[2] = 123;
         result.m_data[8] = 67;
@@ -198,7 +199,7 @@ bool Steam_Networking_Utils::CheckPingDataUpToDate( float flMaxAgeSeconds )
 {
     PRINT_DEBUG("TODO %f", flMaxAgeSeconds);
     init_relay = true;
-    return relay_initialized;
+    return settings->net_diag.result(__func__, relay_initialized);
 }
 
 
@@ -206,7 +207,7 @@ bool Steam_Networking_Utils::IsPingMeasurementInProgress()
 {
     PRINT_DEBUG_TODO();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return false;
+    return settings->net_diag.result(__func__, false);
 }
 
 
@@ -710,6 +711,7 @@ void Steam_Networking_Utils::RunCallbacks()
 {
     if (init_relay && !relay_initialized) {
         relay_initialized = true;
+        settings->net_diag.result("SteamRelayNetworkStatus.queued", k_ESteamNetworkingAvailability_Current);
         SteamRelayNetworkStatus_t data = get_network_status();
         callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
     }

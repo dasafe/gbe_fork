@@ -87,7 +87,7 @@ bool Steam_User::BLoggedOn()
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    return !settings->is_offline();
+    return settings->net_diag.result(__func__, !settings->is_offline());
 }
 
 ELogonState Steam_User::GetLogonState()
@@ -97,14 +97,14 @@ ELogonState Steam_User::GetLogonState()
 
     if (settings->is_offline()) {
         if (call_logged_on) {
-            return k_ELogonStateLoggingOn;
+            return settings->net_diag.result(__func__, k_ELogonStateLoggingOn);
         } else if (call_logged_off) {
-            return k_ELogonStateLoggingOff;
+            return settings->net_diag.result(__func__, k_ELogonStateLoggingOff);
         } else {
-            return k_ELogonStateNotLoggedOn;
+            return settings->net_diag.result(__func__, k_ELogonStateNotLoggedOn);
         }
     } else {
-        return k_ELogonStateLoggedOn;
+        return settings->net_diag.result(__func__, k_ELogonStateLoggedOn);
     }
 }
 
@@ -113,7 +113,7 @@ bool Steam_User::BConnected()
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    return !settings->is_offline();
+    return settings->net_diag.result(__func__, !settings->is_offline());
 }
 
 // returns the CSteamID of the account currently logged into the Steam client
@@ -124,6 +124,7 @@ CSteamID Steam_User::GetSteamID()
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     CSteamID id = settings->get_current_steam_id();
+    if (settings->net_diag.enabled()) settings->net_diag.result("GetSteamID.valid", id.IsValid());
 
     PRINT_DEBUG("GetSteamID() call #%u, returning %llu", settings->global_steamid_call_count, id.ConvertToUint64());
 
@@ -663,9 +664,9 @@ HAuthTicket Steam_User::GetAuthSessionTicket( void *pTicket, int cbMaxTicket, ui
     PRINT_DEBUG("%p [%i] %p", pTicket, cbMaxTicket, pcbTicket);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    if (!pTicket) return k_HAuthTicketInvalid;
-    
-    return auth_manager->getTicket(pTicket, cbMaxTicket, pcbTicket);
+    const auto ticket = pTicket ? auth_manager->getTicket(pTicket, cbMaxTicket, pcbTicket) : k_HAuthTicketInvalid;
+    settings->net_diag.result(__func__, ticket != k_HAuthTicketInvalid, false);
+    return ticket;
 }
 
 // Request a ticket which will be used for webapi "ISteamUserAuth\AuthenticateUserTicket"
@@ -673,10 +674,12 @@ HAuthTicket Steam_User::GetAuthSessionTicket( void *pTicket, int cbMaxTicket, ui
 // the ticket will be returned in callback GetTicketForWebApiResponse_t
 HAuthTicket Steam_User::GetAuthTicketForWebApi( const char *pchIdentity )
 {
-    PRINT_DEBUG("'%s'", pchIdentity);
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    return auth_manager->getWebApiTicket(pchIdentity);
+    const auto ticket = auth_manager->getWebApiTicket(pchIdentity);
+    settings->net_diag.result(__func__, ticket != k_HAuthTicketInvalid, false);
+    return ticket;
 }
 
 // Authenticate ticket from entity steamID to be sure it is valid and isnt reused
@@ -686,7 +689,7 @@ EBeginAuthSessionResult Steam_User::BeginAuthSession( const void *pAuthTicket, i
     PRINT_DEBUG("%i %llu", cbAuthTicket, steamID.ConvertToUint64());
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    return auth_manager->beginAuth(pAuthTicket, cbAuthTicket, steamID);
+    return settings->net_diag.result(__func__, auth_manager->beginAuth(pAuthTicket, cbAuthTicket, steamID), false);
 }
 
 // Stop tracking started by BeginAuthSession - called when no longer playing game with this entity
@@ -704,6 +707,7 @@ void Steam_User::CancelAuthTicket( HAuthTicket hAuthTicket )
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
+    settings->net_diag.write("steam", [](std::ostream &out) { out << " method=CancelAuthTicket"; });
     auth_manager->cancelTicket(hAuthTicket);
 }
 
@@ -796,6 +800,7 @@ SteamAPICall_t Steam_User::RequestEncryptedAppTicket( void *pDataToInclude, int 
     pb.mutable_encrypted_ticket()->assign(serialized.begin(), serialized.end()); // TODO: Find how to encrypt datas
 
     encrypted_app_ticket = pb.SerializeAsString();
+    settings->net_diag.result("RequestEncryptedAppTicket.queued", data.m_eResult, false);
 
     auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
@@ -807,6 +812,9 @@ bool Steam_User::GetEncryptedAppTicket( void *pTicket, int cbMaxTicket, uint32 *
 {
     PRINT_DEBUG("%i %p %p", cbMaxTicket, pTicket, pcbTicket);
     
+    const auto report = [this](bool success) {
+        return settings->net_diag.result("GetEncryptedAppTicket", success, false);
+    };
     // Try to load a token from configs.user.ini first
     if (!settings->customEncryptedAppTicket.empty()) {
         PRINT_DEBUG("Using token from configs.user.ini\n");
@@ -815,16 +823,16 @@ bool Steam_User::GetEncryptedAppTicket( void *pTicket, int cbMaxTicket, uint32 *
         if (pcbTicket) *pcbTicket = ticket_size;
 
         if (cbMaxTicket <= 0) {
-            if (!pcbTicket) return false;
-            return true;
+            if (!pcbTicket) return report(false);
+            return report(true);
         }
 
-        if (!pTicket) return false;
-        if (ticket_size > static_cast<uint32>(cbMaxTicket)) return false;
+        if (!pTicket) return report(false);
+        if (ticket_size > static_cast<uint32>(cbMaxTicket)) return report(false);
 
         memcpy(pTicket, settings->customEncryptedAppTicket.data(), ticket_size);
         PRINT_DEBUG("Successfully used token from configs.user.ini (%u bytes)\n", ticket_size);
-        return true;
+        return report(true);
     }
     
     // Fallback to the standard ticket generation if no token was found or decoded
@@ -832,16 +840,16 @@ bool Steam_User::GetEncryptedAppTicket( void *pTicket, int cbMaxTicket, uint32 *
     if (pcbTicket) *pcbTicket = ticket_size;
 
     if (cbMaxTicket <= 0) {
-        if (!pcbTicket) return false;
-        return true;
+        if (!pcbTicket) return report(false);
+        return report(true);
     }
 
-    if (!pTicket) return false;
-    if (ticket_size > static_cast<uint32>(cbMaxTicket)) return false;
+    if (!pTicket) return report(false);
+    if (ticket_size > static_cast<uint32>(cbMaxTicket)) return report(false);
     encrypted_app_ticket.copy((char *)pTicket, cbMaxTicket);
 
     PRINT_DEBUG("copied successfully");
-    return true;
+    return report(true);
 }
 
 // Trading Card badges data access

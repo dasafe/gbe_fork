@@ -1923,8 +1923,6 @@ static void parse_simple_features(class Settings *settings_client, class Setting
 
     settings_client->steamhttp_live_requests = settings_server->steamhttp_live_requests =
         ini.GetBoolValue("main::connectivity", "steamhttp_live_requests", false);
-    settings_client->steamhttp_diagnostics = settings_server->steamhttp_diagnostics =
-        ini.GetBoolValue("main::connectivity", "steamhttp_diagnostics", false);
     settings_client->download_steamhttp_requests = ini.GetBoolValue("main::connectivity", "download_steamhttp_requests", settings_client->download_steamhttp_requests);
     settings_server->download_steamhttp_requests = ini.GetBoolValue("main::connectivity", "download_steamhttp_requests", settings_server->download_steamhttp_requests);
 
@@ -2252,6 +2250,10 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
     settings_server->set_supported_languages(supported_languages);
 
     parse_simple_features(settings_client, settings_server);
+    if (ini.GetBoolValue("main::connectivity", "steamhttp_diagnostics", false)) {
+        settings_client->net_diag.configure(save_path, appid, false);
+        settings_server->net_diag.configure(save_path, appid, true);
+    }
     parse_stats_features(settings_client, settings_server);
 
     parse_dlc(settings_client, settings_server);

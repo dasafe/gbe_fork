@@ -1,0 +1,110 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <ctime>
+#include <iomanip>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+// The client and game server share one log but have independent polling state.
+// Only pass constant event names and status values here, never SDK payloads.
+class NetworkDiagnostics {
+    using Clock = std::chrono::steady_clock;
+    struct Poll {
+        int value{};
+        unsigned repeats{};
+        Clock::time_point last{};
+    };
+
+    inline static std::mutex log_mutex;
+    std::map<std::string_view, Poll> polls;
+    std::filesystem::path root;
+    uint32_t app{};
+    bool server{};
+
+    template<class Writer>
+    void append(const char *source, Writer fields) const
+    {
+        std::error_code ec;
+        const auto dir = root / std::to_string(app);
+        std::filesystem::create_directories(dir, ec);
+        if (ec) return;
+        const auto path = dir / "steamhttp.log";
+        const auto length = std::filesystem::file_size(path, ec);
+        std::ofstream out(path, !ec && length >= 4 * 1024 * 1024 ? std::ios::trunc : std::ios::app);
+        if (!out) return;
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        out << ms / 1000 << " app=" << app << " source=" << source
+            << " role=" << (server ? "server" : "client") << " time_ms=" << ms;
+        const auto seconds = static_cast<std::time_t>(ms / 1000);
+        std::tm local{};
+#ifdef _WIN32
+        if (localtime_s(&local, &seconds) == 0)
+#else
+        if (localtime_r(&seconds, &local))
+#endif
+            out << " local=" << std::put_time(&local, "%Y-%m-%dT%H:%M:%S");
+        fields(out);
+        out << '\n';
+    }
+
+public:
+    // Configured once before the SDK interfaces and background worker start.
+    void configure(const std::string &save_path, uint32_t id, bool is_server)
+    {
+        root = std::filesystem::u8path(save_path);
+        app = id;
+        server = is_server;
+    }
+
+    bool enabled() const { return !root.empty(); }
+
+    void set_app(uint32_t id)
+    {
+        if (!enabled()) return;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        app = id;
+        polls.clear();
+    }
+
+    template<class Writer>
+    void write(const char *source, Writer fields) const
+    {
+        if (!enabled()) return;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        append(source, fields);
+    }
+
+    // Repeated frame-by-frame checks should not cause frame-by-frame disk I/O.
+    // Always report changes immediately, and never suppress ticket requests.
+    template<class T>
+    T result(const char *method, T value, bool polling = true)
+    {
+        if (!enabled()) return value;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        const int status = static_cast<int>(value);
+        unsigned repeats = 0;
+        if (polling) {
+            const auto now = Clock::now();
+            auto [it, first] = polls.try_emplace(method);
+            auto &poll = it->second;
+            if (!first && poll.value == status && now - poll.last < std::chrono::seconds(2)) {
+                ++poll.repeats;
+                return value;
+            }
+            repeats = poll.repeats;
+            poll = {status, 0, now};
+        }
+        append("steam", [&](std::ostream &out) {
+            out << " method=" << method << " result=" << status << " origin=emulator";
+            if (repeats) out << " prior_repeats=" << repeats;
+        });
+        return value;
+    }
+};

@@ -19,6 +19,7 @@
 #define BASE_INCLUDE_H
 
 #include "common_includes.h"
+#include <atomic>
 #include "callsystem.h"
 
 #define PUSH_BACK_IF_NOT_IN(vector, element) { if(std::find(vector.begin(), vector.end(), element) == vector.end()) vector.push_back(element); }
@@ -70,6 +71,13 @@ inline int get_old_interface_ver(const char *interface_name)
 #if defined(EMU_EXPERIMENTAL_BUILD) && defined(__WINDOWS__)
 bool crack_SteamAPI_RestartAppIfNecessary(uint32 unOwnAppID);
 bool crack_SteamAPI_Init();
+
+struct LanFilterDiagnostics {
+    bool attached{};
+    long commit_error{};
+    std::atomic<unsigned> blocked_connect{0}, blocked_send{0}, redirected_http{0};
+};
+extern LanFilterDiagnostics lan_filter_diagnostics;
 #endif
 
 

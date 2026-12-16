@@ -240,7 +240,7 @@ EPersonaState Steam_Friends::GetPersonaState()
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return k_EPersonaStateOnline;
+    return settings->net_diag.result(__func__, k_EPersonaStateOnline);
 }
 
 void Steam_Friends::SetPersonaState(EPersonaState ePersonaState)
@@ -1012,7 +1012,7 @@ uint32 Steam_Friends::GetUserRestrictions()
 {
     PRINT_DEBUG_TODO();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return k_nUserRestrictionNone;
+    return settings->net_diag.result(__func__, k_nUserRestrictionNone);
 }
 
 EUserRestriction Steam_Friends::GetUserRestrictions_old()

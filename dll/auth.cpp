@@ -853,6 +853,7 @@ HAuthTicket Auth_Manager::getTicket( void *pTicket, int cbMaxTicket, uint32 *pcb
     data.m_eResult = EResult::k_EResultOK;
     
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), STEAM_TICKET_PROCESS_TIME);
+    settings->net_diag.result("GetAuthSessionTicketResponse.queued", data.m_eResult, false);
     outbound.push_back(ticket_data);
 
     return data.m_hAuthTicket;
@@ -873,6 +874,7 @@ HAuthTicket Auth_Manager::getWebApiTicket( const char* pchIdentity )
     data.m_hAuthTicket = (HAuthTicket)ticket_data.number;
     data.m_eResult = EResult::k_EResultOK;
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), STEAM_TICKET_PROCESS_TIME);
+    settings->net_diag.result("GetTicketForWebApiResponse.queued", data.m_eResult, false);
     outbound.push_back(ticket_data);
 
     return data.m_hAuthTicket;

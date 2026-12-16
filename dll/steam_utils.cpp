@@ -51,7 +51,7 @@ EUniverse Steam_Utils::GetConnectedUniverse()
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return k_EUniversePublic;
+    return settings->net_diag.result(__func__, k_EUniversePublic);
 }
 
 

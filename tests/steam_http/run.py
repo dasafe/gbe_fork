@@ -47,7 +47,7 @@ def compile_test(work):
     here = Path(__file__).resolve().parent
     repo = here.parents[1]
     (work / "dll").mkdir()
-    for path in ("dll/steam_http.h", "steam_http.cpp"):
+    for path in ("dll/steam_http.h", "dll/network_diagnostics.h", "dll/process_web_activity.h", "steam_http.cpp"):
         shutil.copy(repo / "dll" / path, work / path)
     shutil.copy(here / "base.h", work / "dll")
     shutil.copy(here / "test.cpp", work)
@@ -55,7 +55,7 @@ def compile_test(work):
     args = [os.getenv("CXX", "c++"), "-std=c++17", "-I", repo / "sdk/steam",
             "test.cpp", "-lcurl", "-o", exe]
     if os.name == "nt":
-        args += ["-DSTEAM_WIN32", "-DNOMINMAX", "-lcrypt32"]
+        args += ["-DSTEAM_WIN32", "-DNOMINMAX", "-lcrypt32", "-liphlpapi", "-lws2_32"]
     else:
         args += ["-D_LINUX", "-pthread"]
     subprocess.run(args, cwd=work, check=True)
@@ -87,7 +87,13 @@ def run(work, exe):
     for event in ("source=network", "source=cache", "source=download-disabled",
                   "source=network-disabled", "source=cancel", "curl=60 "):
         assert event in log, event
-    print("Log privacy, routing and certificate checks passed")
+    assert "disabled_event" not in log
+    assert log.count("method=BLoggedOn ") == 2 and "prior_repeats=32" in log
+    assert log.count("method=ticket_request ") == 2
+    assert "role=server" in log and "role=client" in log
+    assert "method=BLoggedOn result=0 origin=emulator" in log
+    assert all("time_ms=" in line and "local=" in line for line in log.splitlines())
+    print("Log privacy, polling, routing and certificate checks passed")
 
 
 if __name__ == "__main__":

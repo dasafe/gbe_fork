@@ -175,6 +175,7 @@ const std::string& Settings::get_supported_languages() const
 void Settings::set_game_id(CGameID game_id)
 {
     this->game_id = game_id;
+    net_diag.set_app(game_id.AppID());
 }
 
 void Settings::set_lobby(CSteamID lobby_id)
@@ -195,6 +196,7 @@ bool Settings::is_offline()
 void Settings::set_offline(bool offline)
 {
     this->offline = offline;
+    net_diag.result("SetOffline", offline);
 }
 
 uint16 Settings::get_port()

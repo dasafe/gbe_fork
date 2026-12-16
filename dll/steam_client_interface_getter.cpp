@@ -732,14 +732,13 @@ ISteamScreenshots *Steam_Client::GetISteamScreenshots( HSteamUser hSteamuser, HS
 ISteamHTTP *Steam_Client::GetISteamHTTP( HSteamUser hSteamuser, HSteamPipe hSteamPipe, const char *pchVersion )
 {
     PRINT_DEBUG("%s", pchVersion);
-    if (!steam_pipes.count(hSteamPipe) || !hSteamuser) return NULL;
-    Steam_HTTP *steam_http_temp{};
-
-    if (steam_pipes[hSteamPipe].type == Steam_Pipe_Type::SERVER) {
-        steam_http_temp = steam_gameserver_http;
-    } else {
-        steam_http_temp = steam_http;
+    if (!steam_pipes.count(hSteamPipe) || !hSteamuser) {
+        settings_client->net_diag.result("GetISteamHTTP.valid_context", false);
+        return NULL;
     }
+    const bool server = steam_pipes[hSteamPipe].type == Steam_Pipe_Type::SERVER;
+    (server ? settings_server : settings_client)->net_diag.result("GetISteamHTTP.valid_context", true);
+    auto *steam_http_temp = server ? steam_gameserver_http : steam_http;
 
     if (strcmp(pchVersion, "STEAMHTTP_INTERFACE_VERSION001") == 0) {
         return reinterpret_cast<ISteamHTTP *>(static_cast<ISteamHTTP001 *>(steam_http_temp));

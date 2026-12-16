@@ -16,8 +16,6 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_http.h"
-#include <fstream>
-#include <ctime>
 #include <climits>
 #ifdef _WIN32
 #include <wincrypt.h>
@@ -351,25 +349,16 @@ size_t receive_body(char *ptr, size_t size, size_t count, void *ctx)
 
 void Steam_HTTP::diagnose(const Steam_Http_Request *request, const char *source, long status, int error)
 {
-    if (!settings->steamhttp_diagnostics) return;
-    auto app = settings->get_local_game_id().AppID();
-    auto dir = std::filesystem::u8path(Local_Storage::get_user_appdata_path()) / std::to_string(app);
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) return;
-    auto path = dir / "steamhttp.log";
-    auto length = std::filesystem::file_size(path, ec);
-    std::ofstream out(path, !ec && length >= 4 * 1024 * 1024 ? std::ios::trunc : std::ios::app);
-    out << std::time(nullptr) << " app=" << app << " source=" << source;
-    if (request) {
-        auto method = method_name(request->request_method);
-        out << " id=" << request->handle << " method=" << (method ? method : "unknown")
-            << " host=" << (request->protocol == Steam_Http_Request::Protocol_t::Web ? log_host(request->url) : "-")
-            << " status=" << status << " curl=" << error << " bytes=" << request->response.size();
-    } else {
-        out << " live=" << settings->steamhttp_live_requests << " download=" << settings->download_steamhttp_requests << " disable_networking=" << settings->disable_networking;
-    }
-    out << '\n';
+    settings->net_diag.write(source, [&](std::ostream &out) {
+        if (request) {
+            auto method = method_name(request->request_method);
+            out << " id=" << request->handle << " method=" << (method ? method : "unknown")
+                << " host=" << (request->protocol == Steam_Http_Request::Protocol_t::Web ? log_host(request->url) : "-")
+                << " status=" << status << " curl=" << error << " bytes=" << request->response.size();
+        } else {
+            out << " live=" << settings->steamhttp_live_requests << " download=" << settings->download_steamhttp_requests << " disable_networking=" << settings->disable_networking;
+        }
+    });
 }
 
 Steam_HTTP::~Steam_HTTP()
@@ -493,7 +482,7 @@ void Steam_HTTP::RunCallbacks()
         curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &request);
         curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &status);
         curl_multi_remove_handle(multi, msg->easy_handle);
-        if (settings->steamhttp_diagnostics) {
+        if (settings->net_diag.enabled()) {
             char *effective = nullptr;
             if (curl_easy_getinfo(request->easy.get(), CURLINFO_EFFECTIVE_URL, &effective) == CURLE_OK && effective)
                 request->url = effective;
