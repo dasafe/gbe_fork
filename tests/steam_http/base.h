@@ -34,14 +34,18 @@ struct Settings {
     struct Game { unsigned AppID(){return 123;} };
     Game get_local_game_id(){return {};}
 };
-struct SteamCallResults {
-    SteamAPICall_t reserveCallResult(){return 1;}
-    void addCallResult(SteamAPICall_t,int,void*,unsigned){}
-};
-struct SteamCallBacks {
-    HTTPRequestCompleted_t last{};
-    void addCBResult(int id,void *data,unsigned){if(id==last.k_iCallback)last=*(HTTPRequestCompleted_t*)data;}
-};
+#include "isteamuser.h"
+#include "isteamutils.h"
+#include "callsystem.h"
+inline SteamAPICall_t generate_steam_api_call_id()
+{
+    static SteamAPICall_t next{};
+    return ++next;
+}
+inline bool check_timedout(std::chrono::high_resolution_clock::time_point created, double delay)
+{
+    return std::chrono::high_resolution_clock::now() - created >= std::chrono::duration<double>(delay);
+}
 namespace Local_Storage {
     std::string get_game_settings_path(){return "./";}
     std::string get_user_appdata_path(){return "./";}

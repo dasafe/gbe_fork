@@ -173,6 +173,7 @@ void SteamCallResults::rmCallBack(class CCallbackBase *cb)
         }
 
         if (cr.callbacks.size() == 0) {
+            if (!cr.to_delete) trace_ticket(cr, NetworkDiagnostics::Stage::removed);
             cr.to_delete = true;
         }
     }
@@ -220,8 +221,36 @@ void SteamCallResults::setCbAll(void (*cb_all)(std::vector<char> result, int cal
     this->cb_all = cb_all;
 }
 
+// Only read the callback's leading handle. Never copy or trace its ticket bytes.
+static HAuthTicket web_ticket_handle(int callback, const std::vector<char> &result)
+{
+    static_assert(offsetof(GetTicketForWebApiResponse_t, m_hAuthTicket) == 0);
+    HAuthTicket handle = k_HAuthTicketInvalid;
+    if (callback == GetTicketForWebApiResponse_t::k_iCallback && result.size() == sizeof(GetTicketForWebApiResponse_t))
+        memcpy(&handle, result.data(), sizeof(handle));
+    return handle;
+}
+
+void SteamCallResults::trace_manual_read(int callback, const std::vector<char> &result) const
+{
+    if (!diagnostics || !diagnostics->enabled()) return;
+    auto handle = web_ticket_handle(callback, result);
+    if (handle != k_HAuthTicketInvalid)
+        diagnostics->web_ticket_stage(handle, NetworkDiagnostics::Stage::manual_read);
+}
+
+void SteamCallResults::trace_ticket(const Steam_Call_Result &item, NetworkDiagnostics::Stage stage) const
+{
+    if (!diagnostics || !diagnostics->enabled()) return;
+    auto handle = web_ticket_handle(item.iCallback, item.result);
+    if (handle != k_HAuthTicketInvalid) diagnostics->web_ticket_stage(handle, stage);
+}
+
 void SteamCallResults::clear()
 {
+    if (diagnostics && diagnostics->enabled())
+        for (const auto &item : callresults)
+            if (!item.to_delete) trace_ticket(item, NetworkDiagnostics::Stage::cleared);
     callresults.clear();
 }
 
@@ -242,10 +271,16 @@ void SteamCallResults::runCallResults()
                 }
 
                 callresults[index].to_delete = true;
+                const auto ticket = diagnostics && diagnostics->enabled()
+                    ? web_ticket_handle(iCallback, result) : k_HAuthTicketInvalid;
+                if (ticket != k_HAuthTicketInvalid && !callresults[index].has_cb() && !cb_all)
+                    diagnostics->web_ticket_stage(ticket, NetworkDiagnostics::Stage::no_listener);
                 if (callresults[index].has_cb()) {
                     std::vector<class CCallbackBase *> temp_cbs = callresults[index].callbacks;
                     for (auto & cb : temp_cbs) {
                         PRINT_DEBUG("Calling callresult %p %i, kind=%i (0=callback, 1=call result)", cb, cb->GetICallback(), (int)run_call_completed_cb);
+                        if (ticket != k_HAuthTicketInvalid)
+                            diagnostics->web_ticket_stage(ticket, NetworkDiagnostics::Stage::dispatch);
                         global_mutex.unlock();
 
                         //TODO: unlock relock doesn't work if mutex was locked more than once.
@@ -260,6 +295,8 @@ void SteamCallResults::runCallResults()
                         // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
                         global_mutex.lock();
+                        if (ticket != k_HAuthTicketInvalid)
+                            diagnostics->web_ticket_stage(ticket, NetworkDiagnostics::Stage::returned);
                         PRINT_DEBUG("callresult done");
                     }
                 }
@@ -290,10 +327,13 @@ void SteamCallResults::runCallResults()
                 } else {
                     if (cb_all) {
                         cb_all(result, iCallback);
+                        if (ticket != k_HAuthTicketInvalid)
+                            diagnostics->web_ticket_stage(ticket, NetworkDiagnostics::Stage::manual_queue);
                     }
                 }
             } else {
                 if (callresults[index].timed_out()) {
+                    trace_ticket(callresults[index], NetworkDiagnostics::Stage::expired);
                     callresults[index].to_delete = true;
                 }
             }

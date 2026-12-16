@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <deque>
 #include <cstdint>
 #include <ctime>
 #include <iomanip>
@@ -20,6 +22,21 @@ class NetworkDiagnostics {
         unsigned repeats{};
         Clock::time_point last{};
     };
+
+    // A ticket handle is used only for in-memory matching. The log gets an
+    // unrelated sequence number. Keep recent cancelled requests for callbacks
+    // that finish after the game cancels the ticket inside the handler.
+    struct WebAttempt {
+        uint32_t handle;
+        uint64_t sequence;
+        Clock::time_point queued;
+        Clock::time_point delivered{};
+        unsigned deliveries{};
+        bool cancelled{};
+    };
+    std::deque<WebAttempt> attempts;
+    uint64_t next_attempt{};
+    Clock::time_point observe_until{};
 
     inline static std::mutex log_mutex;
     std::map<std::string_view, Poll> polls;
@@ -71,6 +88,56 @@ public:
         std::lock_guard<std::mutex> lock(log_mutex);
         app = id;
         polls.clear();
+        attempts.clear();
+        observe_until = {};
+    }
+
+    void web_ticket_queued(uint32_t handle, int result, bool has_data)
+    {
+        if (!enabled()) return;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        if (attempts.size() >= 64) attempts.pop_front();
+        const auto now = Clock::now();
+        attempts.push_back({handle, ++next_attempt, now});
+        observe_until = now + std::chrono::seconds(5);
+        append("web_ticket", [&](std::ostream &out) {
+            out << " attempt=" << next_attempt << " stage=queued result=" << result
+                << " has_data=" << has_data << " origin=emulator";
+        });
+    }
+
+    enum class Stage { dispatch, returned, manual_queue, manual_read, no_listener, removed, expired, cleared, cancel };
+
+    void web_ticket_stage(uint32_t handle, Stage stage)
+    {
+        if (!enabled()) return;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        auto it = std::find_if(attempts.rbegin(), attempts.rend(),
+            [handle](const WebAttempt &a) { return a.handle == handle; });
+        if (it == attempts.rend()) return; // Includes ordinary session tickets.
+        auto &a = *it;
+        const auto now = Clock::now();
+        if (stage == Stage::dispatch || stage == Stage::manual_read) {
+            if (a.deliveries == 0) a.delivered = now;
+            ++a.deliveries;
+        }
+        if (stage == Stage::cancel) a.cancelled = true;
+        constexpr const char *names[] = {"dispatch", "returned", "manual_queue", "manual_read",
+            "no_listener", "removed", "expired", "cleared", "cancel"};
+        append("web_ticket", [&](std::ostream &out) {
+            out << " attempt=" << a.sequence << " stage=" << names[static_cast<unsigned>(stage)]
+                << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(now - a.queued).count()
+                << " deliveries=" << a.deliveries << " cancelled=" << a.cancelled;
+            if (a.deliveries)
+                out << " since_delivery_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(now - a.delivered).count();
+        });
+    }
+
+    bool observing_web_ticket() const
+    {
+        if (!enabled()) return false;
+        std::lock_guard<std::mutex> lock(log_mutex);
+        return Clock::now() < observe_until;
     }
 
     template<class Writer>

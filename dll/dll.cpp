@@ -1378,6 +1378,10 @@ STEAMAPI_API steam_bool S_CALLTYPE SteamAPI_ManualDispatch_GetNextCallback( HSte
         pCallbackMsg->m_cubParam = static_cast<unsigned long>(q->front().result.size());
         PRINT_DEBUG("cb number %i", q->front().cb_id);
         it->second.got_last_cb = true;
+        if (pCallbackMsg->m_iCallback == GetTicketForWebApiResponse_t::k_iCallback) {
+            auto *results = q == &server_cb ? steam_client->callback_results_server : steam_client->callback_results_client;
+            results->trace_manual_read(q->front().cb_id, q->front().result);
+        }
         return true;
     }
 

@@ -47,7 +47,9 @@ def compile_test(work):
     here = Path(__file__).resolve().parent
     repo = here.parents[1]
     (work / "dll").mkdir()
-    for path in ("dll/steam_http.h", "dll/network_diagnostics.h", "dll/process_web_activity.h", "steam_http.cpp"):
+    (work / "dll/common_includes.h").write_text('#include "base.h"\n')
+    for path in ("dll/steam_http.h", "dll/network_diagnostics.h", "dll/process_web_activity.h",
+                 "dll/callsystem.h", "callsystem.cpp", "steam_http.cpp"):
         shutil.copy(repo / "dll" / path, work / path)
     shutil.copy(here / "base.h", work / "dll")
     shutil.copy(here / "test.cpp", work)
@@ -84,6 +86,15 @@ def run(work, exe):
             tls.shutdown()
     log = (work / "123/steamhttp.log").read_text()
     assert "secret" not in log and "denied" not in log
+    assert not any(field in {str(n) for n in range(908701, 908708)} for field in
+                   (part.split("=")[-1] for part in log.split()))
+    stages = [line.split("stage=")[1].split()[0] for line in log.splitlines() if "source=web_ticket" in line]
+    assert stages == ["queued", "dispatch", "cancel", "returned", "queued", "removed",
+                      "queued", "no_listener", "queued", "cleared", "queued", "manual_queue",
+                      "manual_read", "cancel", "queued", "queued", "cancel", "expired"], stages
+    assert "attempt=6 stage=cancel" in log and "attempt=7 stage=expired" in log
+    assert "attempt=7 stage=queued result=1 has_data=0" in log
+    assert "deliveries=1 cancelled=1 since_delivery_ms=" in log
     for event in ("source=network", "source=cache", "source=download-disabled",
                   "source=network-disabled", "source=cancel", "curl=60 "):
         assert event in log, event
@@ -93,7 +104,7 @@ def run(work, exe):
     assert "role=server" in log and "role=client" in log
     assert "method=BLoggedOn result=0 origin=emulator" in log
     assert all("time_ms=" in line and "local=" in line for line in log.splitlines())
-    print("Log privacy, polling, routing and certificate checks passed")
+    print("Ticket callbacks, log privacy, polling, routing and certificate checks passed")
 
 
 if __name__ == "__main__":

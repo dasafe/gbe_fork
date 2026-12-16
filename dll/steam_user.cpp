@@ -708,6 +708,7 @@ void Steam_User::CancelAuthTicket( HAuthTicket hAuthTicket )
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     settings->net_diag.write("steam", [](std::ostream &out) { out << " method=CancelAuthTicket"; });
+    settings->net_diag.web_ticket_stage(hAuthTicket, NetworkDiagnostics::Stage::cancel);
     auth_manager->cancelTicket(hAuthTicket);
 }
 

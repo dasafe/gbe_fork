@@ -46,13 +46,19 @@ void Steam_Client::sample_web_activity()
     auto &diag = settings_client->net_diag;
     if (!diag.enabled()) return;
 
-    const auto sample = ProcessWebActivity::sample();
+    const bool detail = diag.observing_web_ticket() || settings_server->net_diag.observing_web_ticket();
+    const auto sample = ProcessWebActivity::sample(detail);
     auto now = std::chrono::steady_clock::now();
-    if (!last_web_activity || !(sample == *last_web_activity) ||
+    if (detail || !last_web_activity || !(sample == *last_web_activity) ||
         now - last_web_report >= std::chrono::seconds(15)) {
         diag.write("process_tcp", [&](std::ostream &out) {
             out << " connecting=" << sample.connecting << " established=" << sample.established
                 << " ipv4_error=" << sample.ipv4_error << " ipv6_error=" << sample.ipv6_error;
+            if (detail) {
+                out << " measured=" << sample.measured << " stats_error=" << sample.stats_error;
+                if (sample.measured)
+                    out << " sent_total=" << sample.sent << " received_total=" << sample.received;
+            }
         });
         last_web_activity = sample;
         last_web_report = now;
@@ -112,7 +118,7 @@ Steam_Client::Steam_Client()
     uint32 appid = create_localstorage_settings(&settings_client, &settings_server, &local_storage);
     local_storage->update_save_filenames(Local_Storage::remote_storage_folder);
     settings_client->net_diag.write("session", [&](std::ostream &out) {
-        out << " offline=" << settings_client->is_offline()
+        out << " trace_version=2 offline=" << settings_client->is_offline()
             << " disable_lan_only=" << settings_disable_lan_only()
             << " disable_networking=" << settings_client->disable_networking;
 #if defined(EMU_EXPERIMENTAL_BUILD) && defined(__WINDOWS__)
@@ -165,10 +171,10 @@ Steam_Client::Steam_Client()
         }
     }
 
-    callback_results_client = new SteamCallResults();
+    callback_results_client = new SteamCallResults(&settings_client->net_diag);
     callbacks_client = new SteamCallBacks(callback_results_client);
 
-    callback_results_server = new SteamCallResults();
+    callback_results_server = new SteamCallResults(&settings_server->net_diag);
     callbacks_server = new SteamCallBacks(callback_results_server);
 
     // client

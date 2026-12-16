@@ -19,6 +19,7 @@
 #define __INCLUDED_CALLSYSTEM_H__
 
 #include "common_includes.h"
+#include "network_diagnostics.h"
 
 #define DEFAULT_CB_TIMEOUT 0.002
 #define STEAM_CALLRESULT_TIMEOUT 120.0
@@ -64,7 +65,11 @@ class SteamCallResults {
     std::vector<class CCallbackBase *> completed_callbacks{};
     void (*cb_all)(std::vector<char> result, int callback) = nullptr;
 
+    NetworkDiagnostics *diagnostics{};
+    void trace_ticket(const Steam_Call_Result &item, NetworkDiagnostics::Stage stage) const;
+
 public:
+    explicit SteamCallResults(NetworkDiagnostics *diag = nullptr) : diagnostics(diag) {}
     void addCallCompleted(class CCallbackBase *cb);
 
     void rmCallCompleted(class CCallbackBase *cb);
@@ -86,6 +91,7 @@ public:
     SteamAPICall_t addCallResult(int iCallback, void *result, unsigned int size, double timeout=DEFAULT_CB_TIMEOUT, bool run_call_completed_cb=true);
 
     void setCbAll(void (*cb_all)(std::vector<char> result, int callback));
+    void trace_manual_read(int callback, const std::vector<char> &result) const;
 
     void clear();
 

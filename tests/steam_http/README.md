@@ -22,8 +22,31 @@ the request, service or response. Short connections, reused connections,
 UDP and other ports can escape detection. A lack of SteamHTTP events does
 not establish that the game is offline.
 
+## Correlating a Web API ticket with a failed download
+
+With `trace_version=2` in the session line, group `source=web_ticket` entries by
+role and attempt number. The number is local to this run. The trace tracks the
+last 64 attempts per role in memory. It never writes ticket handles or contents.
+
+* `queued` indicates that the emulator prepared the response. `has_data=0`
+  indicates an empty payload even if the local result was OK.
+* `dispatch` and `returned` bracket the application's callback. For manual
+  delivery, `manual_queue` means pending and `manual_read` means retrieved.
+* `no_listener`, `removed`, `expired` and `cleared` report what happened to a
+  pending callback. Multiple listeners can receive the same attempt.
+* `cancel` shows how many deliveries started and the milliseconds since the
+  first one. Cancellation can happen inside the callback. It is not proof
+  of an authentication error.
+
+For five seconds after queuing, the Windows worker logs each TCP sample.
+`measured` counts established web connections with available byte counters.
+If available, `sent_total` and `received_total` sum the lifetime counters of
+those connections. Totals can fall when a connection closes. `measured=0`
+means there is no byte evidence. The emulator does not enable OS tracing.
+No TCP sample can establish the HTTP status of an encrypted third-party request.
+
 ## Local checks
 
 Run `python tests/steam_http/run.py` with Python 3, OpenSSL, a C++17 compiler
 and libcurl development files. The harness uses local HTTP and HTTPS servers,
-the real SteamHTTP implementation and stand-ins for storage and callback delivery.
+the real SteamHTTP and callback implementations, and stand-ins for storage and the game.

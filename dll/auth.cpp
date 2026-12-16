@@ -873,8 +873,8 @@ HAuthTicket Auth_Manager::getWebApiTicket( const char* pchIdentity )
     data.m_cubTicket = (int)cbTicket;
     data.m_hAuthTicket = (HAuthTicket)ticket_data.number;
     data.m_eResult = EResult::k_EResultOK;
+    settings->net_diag.web_ticket_queued(data.m_hAuthTicket, data.m_eResult, cbTicket != 0);
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), STEAM_TICKET_PROCESS_TIME);
-    settings->net_diag.result("GetTicketForWebApiResponse.queued", data.m_eResult, false);
     outbound.push_back(ticket_data);
 
     return data.m_hAuthTicket;
