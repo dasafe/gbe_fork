@@ -2588,9 +2588,6 @@ void Steam_Overlay::render_main_window()
             ImGui::SetNextWindowBgAlpha(1.0f);
             ImGui::SetNextWindowPos(ImVec2(ImGui::GetFontSize() * 4, std::max(ImGui::GetFontSize() * 10, io.DisplaySize.y * 0.15f)), ImGuiCond_FirstUseEver);
             if (ImGui::Begin(translationAchievementWindow[current_language], &show_achievements)) {
-                ImGui::Text("%s", translationListOfAchievements[current_language]);
-                ImGui::BeginChild(translationAchievements[current_language]);
-
                 // Build sorted index lists: unlocked by time desc, locked in API order
                 std::vector<size_t> unlocked_idx, locked_idx;
                 unlocked_idx.reserve(achievements.size());
@@ -2614,6 +2611,14 @@ void Steam_Overlay::render_main_window()
                         if (pct_b < 0.0f) return true;
                         return pct_a > pct_b;
                     });
+
+                // Keep the summary visible when scrolling or collapsing either section.
+                const size_t total = achievements.size();
+                const size_t unlocked = unlocked_idx.size();
+                const double completion = 100.0 * unlocked / total;
+                ImGui::TextWrapped("%s  %zu / %zu   (%.1f%%)", translationUnlocked[current_language],
+                    unlocked, total, unlocked == total ? 100.0 : (std::min)(99.9, completion));
+                ImGui::BeginChild(translationAchievements[current_language]);
 
                 // Lambda to render a single achievement card
                 auto render_ach = [this](Overlay_Achievement &x) {

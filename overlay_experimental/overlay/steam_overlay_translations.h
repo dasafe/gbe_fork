@@ -2875,10 +2875,10 @@ const char translationUnlocked[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFF
   u8"Разблокировано",
 
 	// 22 - Spanish
-  u8"Unlocked",
+  u8"Desbloqueados",
 
 	// 23 - Latin American
-  u8"Unlocked",
+  u8"Desbloqueados",
 
 	// 24 - Swedish
   u8"Unlocked",
@@ -3067,10 +3067,10 @@ const char translationLocked[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFER
   u8"Заблокировано",
 
 	// 22 - Spanish
-  u8"Locked",
+  u8"Bloqueados",
 
 	// 23 - Latin American
-  u8"Locked",
+  u8"Bloqueados",
 
 	// 24 - Swedish
   u8"Locked",
