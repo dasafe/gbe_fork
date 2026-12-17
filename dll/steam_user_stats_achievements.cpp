@@ -626,8 +626,9 @@ bool Steam_User_Stats::IndicateAchievementProgress( const char *pchName, uint32 
 
     // save new progress
     try {
-        auto old_progress = user_achievements.value(actual_ach_name, nlohmann::json{}).value("progress", ~nCurProgress);
-        if (old_progress != nCurProgress) {
+        const auto old = user_achievements.find(actual_ach_name);
+        if (old == user_achievements.end() || old->value("progress", ~nCurProgress) != nCurProgress ||
+            old->value("max_progress", uint32{}) != nMaxProgress) {
             user_achievements[actual_ach_name]["progress"] = nCurProgress;
             user_achievements[actual_ach_name]["max_progress"] = nMaxProgress;
             

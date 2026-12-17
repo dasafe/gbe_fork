@@ -75,6 +75,7 @@ struct Overlay_Achievement
     std::string description{}; // description
     uint32 progress{};
     uint32 max_progress{};
+    bool preview{};
     bool hidden{};
     bool achieved{};
     uint32 unlock_time{};
@@ -133,7 +134,7 @@ class Steam_Overlay
 
     bool is_ready = false;
 
-    ENotificationPosition notif_position = ENotificationPosition::k_EPositionBottomLeft;
+    ENotificationPosition notif_position = ENotificationPosition::k_EPositionInvalid;
     int h_inset = 0;
     int v_inset = 0;
     std::string show_url{};
@@ -173,6 +174,16 @@ class Steam_Overlay
     // (ActivateGameOverlayInviteDialog()). invite_friend() must send the invitation
     // to this specific lobby, not the last joined one
     std::atomic<uint64> invite_lobby_id{};
+
+    // Stats callbacks can arrive before the renderer starts.
+    struct AchievementUpdate {
+        std::string name;
+        bool earned, for_progress;
+        uint32 unlock_time, progress, max_progress;
+    };
+    std::mutex achievement_updates_mutex{};
+    std::vector<AchievementUpdate> achievement_updates{};
+    void apply_achievement_updates();
 
     // Rate-limiting queue for achievement notifications
     struct ScheduledAchievement {

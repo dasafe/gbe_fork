@@ -830,7 +830,8 @@ int find_free_notification_id(std::vector<Notification> const& notifications)
     });
 
 
-    return find_free_id(ids, base_friend_window_id);
+    // Zero is the failure sentinel.
+    return find_free_id(ids, base_notif_window_id + 1);
 }
 
 bool Steam_Overlay::submit_notification(
@@ -898,6 +899,7 @@ void Steam_Overlay::show_test_achievement()
 {
     PRINT_DEBUG_ENTRY();
     Overlay_Achievement ach{};
+    ach.preview = true;
     ach.title = translationTestAchievement[current_language];
     ach.description = "~~~ " + ach.title + " ~~~";
     ach.achieved = true;
@@ -1202,6 +1204,15 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
     break;
     default: PRINT_DEBUG("ERROR: unhandled notification type %i", (int)noti.type); break;
     }
+    // Keep per-category positions until the game explicitly selects a corner.
+    using Position = Overlay_Appearance::NotificationPosition;
+    switch (notif_position) {
+        case k_EPositionTopLeft: pos = Position::top_left; break;
+        case k_EPositionTopRight: pos = Position::top_right; break;
+        case k_EPositionBottomLeft: pos = Position::bot_left; break;
+        case k_EPositionBottomRight: pos = Position::bot_right; break;
+        default: break;
+    }
     // add some y padding for niceness
     noti_height += 2 * global_style.WindowPadding.y;
 
@@ -1210,7 +1221,7 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
     float y = 0.0f;
     float animate_size = 0.0f;
     const float margin_y = settings->overlay_appearance.notification_margin_y;
-    const float margin_x = settings->overlay_appearance.notification_margin_x;
+    const float margin_x = settings->overlay_appearance.notification_margin_x + h_inset;
 
     switch (pos) {
     // top
@@ -1321,6 +1332,20 @@ ImVec4 Steam_Overlay::get_notification_bg_rgba_safe()
     );
 }
 
+// Overstrike using the same wrap width without creating a second layout item.
+static void draw_achievement_title(const char *text, bool bold, bool wrap)
+{
+    const float width = wrap ? ImGui::GetContentRegionAvail().x : 0.0f;
+    if (wrap) ImGui::TextWrapped("%s", text);
+    else ImGui::TextUnformatted(text);
+    if (bold && ImGui::IsItemVisible()) {
+        auto pos = ImGui::GetItemRectMin();
+        pos.x += 1.0f;
+        ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(), pos,
+            ImGui::GetColorU32(ImGuiCol_Text), text, nullptr, width);
+    }
+}
+
 void Steam_Overlay::build_notifications(float width, float height)
 {
     auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
@@ -1331,6 +1356,9 @@ void Steam_Overlay::build_notifications(float width, float height)
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, settings->overlay_appearance.notification_rounding);
 
     NotificationsCoords coords{};
+    // Only the first window in each stack needs the extra vertical inset.
+    coords.top_left.second = coords.top_center.second = coords.top_right.second = static_cast<float>(v_inset);
+    coords.bot_left.second = coords.bot_center.second = coords.bot_right.second = static_cast<float>(v_inset);
     for (auto it = notifications.begin(); it != notifications.end(); ++it) {
         auto noti_duration = get_notification_duration((notification_type)it->type);
         if (noti_duration.count() <= 0) {
@@ -1404,7 +1432,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                     auto &icon_rsrc = (notification_type)it->type == notification_type::achievement
                         ? ach.icon
                         : ach.icon_gray;
-                    if (icon_rsrc->GetResourceId() != 0 && ImGui::BeginTable("imgui_table", 2)) {
+                    if (icon_rsrc && icon_rsrc->GetResourceId() != 0 && ImGui::BeginTable("imgui_table", 2)) {
                         ImGui::TableSetupColumn("imgui_table_image", ImGuiTableColumnFlags_WidthFixed, settings->overlay_appearance.icon_size);
                         ImGui::TableSetupColumn("imgui_table_text");
                         ImGui::TableNextRow(ImGuiTableRowFlags_None, settings->overlay_appearance.icon_size);
@@ -1413,7 +1441,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                         ImGui::Image(icon_rsrc->GetResourceId(), ImVec2(settings->overlay_appearance.icon_size, settings->overlay_appearance.icon_size));
                         ImGui::TableSetColumnIndex(1);
                         ImGui::PushFont(font_ach_title);
-                        ImGui::TextWrapped("%s", ach.title.c_str());
+                        draw_achievement_title(ach.title.c_str(), settings->overlay_appearance.font_ach_title_bold, true);
                         ImGui::PopFont();
                         if (ach.description.size()) {
                             ImGui::PushFont(font_ach_desc);
@@ -1424,7 +1452,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                         ImGui::EndTable();
                     } else {
                         ImGui::PushFont(font_ach_title);
-                        ImGui::TextWrapped("%s", ach.title.c_str());
+                        draw_achievement_title(ach.title.c_str(), settings->overlay_appearance.font_ach_title_bold, true);
                         ImGui::PopFont();
                         if (ach.description.size()) {
                             ImGui::PushFont(font_ach_desc);
@@ -1682,8 +1710,8 @@ void Steam_Overlay::build_notifications(float width, float height)
                 break;
             }
 
-            // Archive to notification history (lightweight copy, no pointers/GPU resources)
-            {
+            // Synthetic previews must never enter the history.
+            if (!item.ach || !item.ach->preview) {
                 NotificationHistoryEntry entry{};
                 // Use actual achievement unlock time when available,
                 // otherwise fall back to the notification display time.
@@ -1751,8 +1779,12 @@ void Steam_Overlay::post_achievement_notification(Overlay_Achievement &ach, bool
 
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(overlay_mutex);
-    if (!Ready()) return;
     achievement_queue.push_back({ach, for_progress});
+    if (ach.hidden && !ach.achieved) {
+        auto &copy = achievement_queue.back().ach;
+        copy.title = translationHiddenAchievement[current_language];
+        copy.description.clear();
+    }
 }
 
 static VRToastImageRequest vr_toast_style(const Overlay_Appearance &style)
@@ -1808,10 +1840,10 @@ void Steam_Overlay::process_achievement_queue()
     // One schedule for both outputs. A failed native upload always keeps
     // desktop delivery, and the sound follows actual presentation.
     while (!achievement_queue.empty() && std::chrono::steady_clock::now() >= next_achievement) {
-        if (vr_bridge && vr_bridge->Busy()) break;
         auto &item = achievement_queue.front();
+        if (!item.ach.preview && vr_bridge && vr_bridge->Busy()) break;
         bool delivered = false;
-        if (vr_bridge && vr_bridge->WantsToast()) {
+        if (!item.ach.preview && vr_bridge && vr_bridge->WantsToast()) {
             // Callbacks enter with global_mutex held. Avoid lock inversion
             // when requesting an icon from the render thread.
             std::unique_lock lock(global_mutex, std::try_to_lock);
@@ -1822,10 +1854,11 @@ void Steam_Overlay::process_achievement_queue()
         }
         if (!delivered || !settings->vr_overlay_config.suppress_desktop_achievements) {
             try_load_ach_icon(item.ach, !item.for_progress, settings->paginated_achievements_icons == 0);
-            submit_notification(item.for_progress ? notification_type::achievement_progress : notification_type::achievement,
+            delivered |= submit_notification(item.for_progress ? notification_type::achievement_progress : notification_type::achievement,
                                 item.ach.title + "\n" + item.ach.description, {}, &item.ach);
         }
-        notify_sound_user_achievement();
+        if (!delivered) break;
+        if (!item.for_progress) notify_sound_user_achievement();
         achievement_queue.pop_front();
         next_achievement = std::chrono::steady_clock::now() +
             std::chrono::milliseconds(settings->achievement_notification_delay_ms);
@@ -2005,11 +2038,14 @@ bool Steam_Overlay::try_load_ach_icon(Overlay_Achievement &ach, bool achieved, b
     if (!settings->overlay_upload_achs_icons_to_gpu) return false; // don't upload anything to the GPU
 
     auto &icon_rsrc = achieved ? ach.icon : ach.icon_gray;
+    if (!icon_rsrc) return false;
     if (icon_rsrc->GetResourceId() != 0) return true;
 
     // icons needs to be loaded, but we're not allowed
     if (!upload_new_icon_to_gpu) return false;
 
+    std::unique_lock lock(global_mutex, std::try_to_lock);
+    if (!lock) return false;
     int &icon_handle = achieved ? ach.icon_handle : ach.icon_gray_handle;
     if (Settings::UNLOADED_IMAGE_HANDLE == icon_handle) { // not loaded yet
         icon_handle = get_steam_client()->steam_user_stats->get_achievement_icon_handle(ach.name, achieved);
@@ -2032,6 +2068,7 @@ void Steam_Overlay::overlay_render_proc()
     std::lock_guard lock(overlay_mutex);
 
     if (!Ready()) return;
+    apply_achievement_updates();
 
     if (vr_bridge) {
         vr_bridge->Tick();
@@ -2491,7 +2528,7 @@ void Steam_Overlay::render_main_window()
                             it->type == static_cast<uint8>(notification_type::achievement_progress)) {
                             size_t pos = display_msg.find('\n');
                             if (pos != std::string::npos) {
-                                display_msg.replace(pos, 1, " â€” ");
+                                display_msg.replace(pos, 1, pos + 1 == display_msg.size() ? "" : " \xE2\x80\x94 ");
                             }
                         }
 
@@ -2584,7 +2621,8 @@ void Steam_Overlay::render_main_window()
                     const bool hidden = x.hidden && !achieved;
 
                     if (x.unlock_percentage < 0.0f && x.name.size()) {
-                        x.unlock_percentage = static_cast<float>(
+                        std::unique_lock lock(global_mutex, std::try_to_lock);
+                        if (lock) x.unlock_percentage = static_cast<float>(
                             get_steam_client()->steam_user_stats->GetAchievementUnlockPercentage(x.name.c_str()));
                     }
 
@@ -2595,8 +2633,9 @@ void Steam_Overlay::render_main_window()
                     ImGui::Separator();
 
                     bool could_create_ach_table_entry = false;
-                    if (x.icon->GetResourceId() != 0 || x.icon_gray->GetResourceId() != 0) {
-                        if (ImGui::BeginTable(x.title.c_str(), 2)) {
+                    auto *icon_rsrc = achieved ? x.icon : x.icon_gray;
+                    if (icon_rsrc && icon_rsrc->GetResourceId() != 0) {
+                        if (ImGui::BeginTable(x.name.c_str(), 2)) {
                             could_create_ach_table_entry = true;
 
                             ImGui::TableSetupColumn("imgui_table_image", ImGuiTableColumnFlags_WidthFixed, settings->overlay_appearance.icon_size);
@@ -2604,7 +2643,6 @@ void Steam_Overlay::render_main_window()
                             ImGui::TableNextRow(ImGuiTableRowFlags_None, settings->overlay_appearance.icon_size);
 
                             ImGui::TableSetColumnIndex(0);
-                            auto &icon_rsrc = achieved ? x.icon : x.icon_gray;
                             if (icon_rsrc->GetResourceId() != 0) {
                                 ImGui::Image(
                                     icon_rsrc->GetResourceId(),
@@ -2651,7 +2689,8 @@ void Steam_Overlay::render_main_window()
                         }
                     }
 
-                    ImGui::Text("%s", x.title.c_str());
+                    draw_achievement_title(hidden ? translationHiddenAchievement[current_language] : x.title.c_str(),
+                        settings->overlay_appearance.font_ach_title_bold, false);
                     if (x.unlock_percentage >= 0.0f) {
                         float display_pct = x.unlock_percentage;
                         if (display_pct < 0.1f) {
@@ -2668,15 +2707,13 @@ void Steam_Overlay::render_main_window()
                     }
 
                     if (hidden) {
-                        ImGui::Text("%s", translationHiddenAchievement[current_language]);
-                        ImGui::SameLine();
-
                         ImGui::PushID(&x);
                         ImGui::SmallButton(translationShow[current_language]);
                         bool show = ImGui::IsItemActive();
                         ImGui::PopID();
 
                         if (show) {
+                            draw_achievement_title(x.title.c_str(), settings->overlay_appearance.font_ach_title_bold, true);
                             ImGui::TextWrapped("%s", x.description.c_str());
                         }
                     } else {
@@ -2700,7 +2737,7 @@ void Steam_Overlay::render_main_window()
                 // --- Unlocked section ---
                 if (ImGui::CollapsingHeader(translationUnlocked[current_language], settings->overlay_appearance.unlocked_expanded ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None)) {
                     if (unlocked_idx.empty()) {
-                        ImGui::TextDisabled(translationNoUnlockedAchievements[current_language]);
+                        ImGui::TextDisabled("%s", translationNoUnlockedAchievements[current_language]);
                     } else {
                         for (auto idx : unlocked_idx) {
                             render_ach(achievements[idx]);
@@ -2711,7 +2748,7 @@ void Steam_Overlay::render_main_window()
                 // --- Locked section ---
                 if (ImGui::CollapsingHeader(translationLocked[current_language], settings->overlay_appearance.locked_expanded ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None)) {
                     if (locked_idx.empty()) {
-                        ImGui::TextDisabled(translationAllAchievementsUnlocked[current_language]);
+                        ImGui::TextDisabled("%s", translationAllAchievementsUnlocked[current_language]);
                     } else {
                         for (auto idx : locked_idx) {
                             render_ach(achievements[idx]);
@@ -2904,6 +2941,11 @@ void Steam_Overlay::UnSetupOverlay()
         vr_bridge.reset();
         vr_font_loaded = false;
         achievement_queue.clear();
+        {
+            std::lock_guard updates_lock(achievement_updates_mutex);
+            achievement_updates.clear();
+        }
+        notifications.clear();
         next_achievement = {};
 
         renderer_hook_init_thread.kill();
@@ -2918,18 +2960,22 @@ void Steam_Overlay::UnSetupOverlay()
             _renderer->OverlayProc = [](){};
 
             allow_renderer_frame_processing(false, true);
+            renderer_frame_processing_requests = 0;
             obscure_game_input(false);
 
             PRINT_DEBUG("releasing any images resources");
             for (auto &ach : achievements) {
-                if (ach.icon->GetResourceId() != 0) {
+                if (ach.icon && ach.icon->GetResourceId() != 0) {
                     ach.icon->Unload();
                 }
 
-                if (ach.icon_gray->GetResourceId() != 0) {
+                if (ach.icon_gray && ach.icon_gray->GetResourceId() != 0) {
                     ach.icon_gray->Unload();
                 }
             }
+
+            achievements.clear();
+            last_loaded_ach_icon = 0;
 
             // Unload screenshot textures
             for (auto &item : screenshot_items) {
@@ -2978,7 +3024,7 @@ void Steam_Overlay::SetNotificationPosition(ENotificationPosition eNotificationP
 {
     if (settings->disable_overlay) return;
 
-    PRINT_DEBUG("TODO %i", (int)eNotificationPosition);
+    PRINT_DEBUG("%i", (int)eNotificationPosition);
     std::lock_guard<std::recursive_mutex> lock(overlay_mutex);
 
     notif_position = eNotificationPosition;
@@ -2988,11 +3034,11 @@ void Steam_Overlay::SetNotificationInset(int nHorizontalInset, int nVerticalInse
 {
     if (settings->disable_overlay) return;
 
-    PRINT_DEBUG("TODO x=%i y=%i", nHorizontalInset, nVerticalInset);
+    PRINT_DEBUG("x=%i y=%i", nHorizontalInset, nVerticalInset);
     std::lock_guard<std::recursive_mutex> lock(overlay_mutex);
 
-    h_inset = nHorizontalInset;
-    v_inset = nVerticalInset;
+    h_inset = (std::max)(0, nHorizontalInset);
+    v_inset = (std::max)(0, nVerticalInset);
 }
 
 void Steam_Overlay::OpenOverlayInvite(CSteamID lobbyId)
@@ -3137,42 +3183,39 @@ void Steam_Overlay::AddAchievementNotification(const std::string &ach_name, nloh
 {
     if (settings->disable_overlay) return;
 
-    PRINT_DEBUG("'%s' %i", ach_name.c_str(), (int)for_progress);
-    std::lock_guard<std::recursive_mutex> lock(overlay_mutex);
-
-    // Update achievement data regardless of Ready() state.
-    // This keeps the achievement list accurate even if the overlay isn't
-    // fully initialized yet (e.g., during the startup window before late_init_imgui).
-    for (auto &a : achievements) {
-        if (a.name == ach_name) {
-            try {
-                // lock to prevent modifications to this json object
-                std::lock_guard<std::recursive_mutex> lock2(global_mutex);
-
-                a.achieved = ach.value("earned", false);
-                a.unlock_time = ach.value("earned_time", static_cast<uint32>(0));
-                a.progress = ach.value("progress", static_cast<uint32>(0));
-                a.max_progress = ach.value("max_progress", static_cast<uint32>(0));
-            } catch(...) {}
-
-            vr_dashboard_list_dirty = true;
-            // Notification settings do not affect the dashboard list.
-            if (!Ready()) return;
-
-            if (a.achieved && !for_progress) { // here we don't show the progress indications
-                post_achievement_notification(a, for_progress);
-                // sound is now played when notification is actually shown (delayed with queue)
-            } else if (for_progress && !settings->disable_overlay_achievement_progress) { // progress indication is shown for locked achievements only
-                // post notification if this isn't a progress, or a progress and the user didn't disable these notifications
-                post_achievement_notification(a, for_progress);
-                // don't play sound
-            }
-            break;
-        }
+    // Never wait for overlay_mutex while a Steam callback owns global_mutex.
+    // Preserve events received before load_achievements_data().
+    try {
+        AchievementUpdate update{ach_name, ach.value("earned", false), for_progress,
+            ach.value("earned_time", uint32{}), ach.value("progress", uint32{}), ach.value("max_progress", uint32{})};
+        std::lock_guard lock(achievement_updates_mutex);
+        achievement_updates.push_back(std::move(update));
+    } catch (const nlohmann::json::exception &) {
+        PRINT_DEBUG("invalid achievement data for '%s'", ach_name.c_str());
     }
 }
 
+void Steam_Overlay::apply_achievement_updates()
+{
+    std::vector<AchievementUpdate> updates;
+    {
+        std::lock_guard lock(achievement_updates_mutex);
+        updates.swap(achievement_updates);
+    }
+    for (const auto &event : updates) {
+        auto it = std::find_if(achievements.begin(), achievements.end(),
+            [&event](const auto &a) { return a.name == event.name; });
+        if (it == achievements.end()) continue;
+        it->achieved = event.earned;
+        it->unlock_time = event.unlock_time;
+        it->progress = event.progress;
+        it->max_progress = event.max_progress;
+        vr_dashboard_list_dirty = true;
 
+        if (event.for_progress ? (!event.earned && !settings->disable_overlay_achievement_progress) : event.earned)
+            post_achievement_notification(*it, event.for_progress);
+    }
+}
 
 // -- steam run callbacks --
 void Steam_Overlay::steam_run_callback_update_my_lobby()
