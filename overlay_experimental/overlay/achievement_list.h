@@ -6,6 +6,29 @@
 
 namespace desktop_achievements {
 
+enum class Rarity { common, epic, legendary };
+
+constexpr Rarity rarity(bool unlocked, float percent)
+{
+    // Unknown (-1) and non-finite values must not receive an accent.
+    if (!unlocked || !(percent >= 0.0f && percent <= 10.0f)) return Rarity::common;
+    return percent <= 1.0f ? Rarity::legendary : Rarity::epic;
+}
+
+struct Highlight {
+    float position{}, intensity{};
+};
+
+// One soft pulse during the stationary part of the toast. Short notifications
+// finish the effect before sliding out. Never extend the configured lifetime.
+constexpr Highlight legendary_highlight(float elapsed_ms, float duration_ms)
+{
+    const float span = (std::min)(duration_ms, 1200.0f);
+    if (elapsed_ms <= 0.0f || elapsed_ms >= span) return {};
+    const float t = elapsed_ms / span;
+    return {t * t * (3.0f - 2.0f * t), 16.0f * t * t * (1.0f - t) * (1.0f - t)};
+}
+
 // Heights vary with wrapping, icon availability, progress and the reveal button.
 // Only estimate unvisited rows. Use actual cursor advances once a card is drawn.
 struct Rows {

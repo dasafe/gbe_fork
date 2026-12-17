@@ -120,6 +120,27 @@ void *Runtime::resolve(const char *version, bool) {
 }
 }
 
+static void test_desktop_rarity()
+{
+    using namespace desktop_achievements;
+    assert(rarity(false, 0.5f) == Rarity::common);
+    assert(rarity(true, -1.0f) == Rarity::common);
+    assert(rarity(true, 0.0f) == Rarity::legendary);
+    assert(rarity(true, 1.0f) == Rarity::legendary);
+    assert(rarity(true, 1.01f) == Rarity::epic);
+    assert(rarity(true, 10.0f) == Rarity::epic);
+    assert(rarity(true, 10.01f) == Rarity::common);
+
+    assert(legendary_highlight(-100, 6000).intensity == 0);
+    assert(legendary_highlight(0, 6000).intensity == 0);
+    const auto peak = legendary_highlight(600, 6000);
+    assert(peak.position == 0.5f && peak.intensity == 1.0f);
+    assert(legendary_highlight(1200, 6000).intensity == 0);
+    assert(legendary_highlight(1800, 6000).intensity == 0);
+    assert(legendary_highlight(150, 300).intensity == 1.0f);
+    assert(legendary_highlight(300, 300).intensity == 0);
+}
+
 static void test_achievement_list()
 {
     struct Entry { bool achieved; uint32_t unlock_time; float unlock_percentage; };
@@ -470,6 +491,7 @@ int main()
 #else
     setenv("TMPDIR", dir.c_str(), 1);
 #endif
+    test_desktop_rarity();
     test_achievement_list();
     test_inputs_and_timing();
     test_text();

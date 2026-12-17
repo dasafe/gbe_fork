@@ -1358,7 +1358,9 @@ bool Steam_User_Stats::run_first_time_setup()
             // Store token and unlock_percentage for later
             entry["token_name"] = "NEW_ACHIEVEMENT_1_" + std::to_string(idx) + "_NAME";
             entry["token_desc"] = "NEW_ACHIEVEMENT_1_" + std::to_string(idx) + "_DESC";
-            entry["unlock_percentage"] = ach.value("unlock_percentage", 0.0);
+            // A missing percentage is unknown, not a legendary 0% unlock.
+            if (ach.contains("unlock_percentage") && ach["unlock_percentage"].is_number())
+                entry["unlock_percentage"] = ach["unlock_percentage"];
             ach_translations[name] = entry;
             ++idx;
         }

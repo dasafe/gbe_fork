@@ -150,6 +150,7 @@ class Steam_Overlay
     bool show_overlay = false;
     bool show_user_info = false;
     bool show_achievements = false;
+    unsigned achievement_preview_index{};
     bool show_settings = false;
 
     // warn when using local save

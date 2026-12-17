@@ -907,32 +907,25 @@ void Steam_Overlay::show_test_achievement()
     ach.preview = true;
     ach.title = translationTestAchievement[current_language];
     ach.description = "~~~ " + ach.title + " ~~~";
-    ach.achieved = true;
-
-    // random add icon
-    if (achievements.size()) {
-        size_t rand_idx = common_helpers::rand_number(achievements.size() - 1);
-        auto &rand_ach = achievements[rand_idx];
-        bool achieved = rand_idx < (achievements.size() / 2);
-        // force upload to GPU if the pagination is request-based
-        try_load_ach_icon(rand_ach, achieved, settings->paginated_achievements_icons == 0);
-        ach.icon = rand_ach.icon;
-        ach.icon_gray = rand_ach.icon_gray;
-        ach.name = rand_ach.name;
-        ach.icon_handle = rand_ach.icon_handle;
-        ach.icon_gray_handle = rand_ach.icon_gray_handle;
+    // Make each desktop style easy to preview without relying on random draws.
+    const unsigned sample = achievement_preview_index++ % 4;
+    const bool for_progress = sample == 3;
+    ach.achieved = !for_progress;
+    if (sample == 0) ach.unlock_percentage = 0.5f;
+    if (sample == 1) ach.unlock_percentage = 5.0f;
+    if (for_progress) {
+        ach.max_progress = 100;
+        ach.progress = 75;
     }
 
-    // randomly add progress
-    bool for_progress = false;
-    if (common_helpers::rand_number(1000) % 4 == 0) {
-        for_progress = true;
-        uint32 progress = (uint32)(common_helpers::rand_number(500) / 10 + 50); // [50, 100]
-        ach.max_progress = 100;
-        ach.progress = progress;
-        ach.achieved = false;
-    } else if (common_helpers::rand_number(1000) % 2) {
-        ach.unlock_percentage = 1.0f;
+    if (!achievements.empty()) {
+        auto &source = achievements[common_helpers::rand_number(achievements.size() - 1)];
+        try_load_ach_icon(source, ach.achieved, settings->paginated_achievements_icons == 0);
+        ach.icon = source.icon;
+        ach.icon_gray = source.icon_gray;
+        ach.name = source.name;
+        ach.icon_handle = source.icon_handle;
+        ach.icon_gray_handle = source.icon_gray_handle;
     }
 
     post_achievement_notification(ach, for_progress);
@@ -1334,6 +1327,38 @@ static void draw_achievement_title(const char *text, bool bold, bool wrap)
     }
 }
 
+using desktop_achievements::Rarity;
+
+static ImU32 achievement_edge(Rarity tier, int alpha)
+{
+    return tier == Rarity::legendary ? IM_COL32(255, 100, 124, alpha) : IM_COL32(255, 215, 90, alpha);
+}
+
+static ImU32 achievement_glow(Rarity tier, int alpha)
+{
+    return tier == Rarity::legendary ? IM_COL32(222, 54, 91, alpha) : IM_COL32(218, 165, 32, alpha);
+}
+
+// Keep the reflection on the straight portions of the frame, away from text.
+static void draw_legendary_highlight(ImDrawList *dl, ImVec2 lo, ImVec2 hi, float rounding,
+                                     desktop_achievements::Highlight highlight, float opacity)
+{
+    if (highlight.intensity <= 0.0f || opacity <= 0.0f) return;
+    const float inset = (std::max)(2.0f, rounding);
+    const float width = hi.x - lo.x - 2.0f * inset;
+    if (width <= 0.0f) return;
+    const float radius = (std::min)(52.0f, width * 0.12f);
+    const float offset = radius + (width - 2.0f * radius) * highlight.position;
+    const ImU32 clear = IM_COL32(255, 230, 219, 0);
+    const ImU32 peak = IM_COL32(255, 230, 219, (int)(205.0f * opacity * highlight.intensity));
+    auto reflection = [&](float x, float y) {
+        dl->AddRectFilledMultiColor({x - radius, y - 1}, {x, y + 1}, clear, peak, peak, clear);
+        dl->AddRectFilledMultiColor({x, y - 1}, {x + radius, y + 1}, peak, clear, clear, peak);
+    };
+    reflection(lo.x + inset + offset, lo.y + 0.5f);
+    reflection(hi.x - inset - offset, hi.y - 0.5f);
+}
+
 void Steam_Overlay::build_notifications(float width, float height)
 {
     const auto now = std::chrono::steady_clock::now();
@@ -1366,22 +1391,16 @@ void Steam_Overlay::build_notifications(float width, float height)
             ? settings->overlay_appearance.notification_a
             : 1.0f;
 
-        const bool is_rare_achievement =
-            (notification_type)it->type == notification_type::achievement &&
-            it->ach.has_value() &&
-            it->ach->unlock_percentage >= 0.0f &&
-            it->ach->unlock_percentage <= 10.0f;
-        const bool is_achievement =
-            (notification_type)it->type == notification_type::achievement;
-
-        ImGui::PushStyleColor(ImGuiCol_Border, is_rare_achievement
-            ? ImVec4(32.0f / 255.0f, 24.0f / 255.0f, 8.0f / 255.0f, settings_noti_alpha)
-            : is_achievement
-                ? ImVec4(0.0f, 0.0f, 0.0f, settings_noti_alpha)
-                : ImVec4(0, 0, 0, settings_noti_alpha));
+        const bool is_achievement = (notification_type)it->type == notification_type::achievement;
+        const auto tier = desktop_achievements::rarity(is_achievement, it->ach ? it->ach->unlock_percentage : -1.0f);
+        const bool accented = tier != Rarity::common;
+        ImVec4 border(0, 0, 0, settings_noti_alpha);
+        if (tier == Rarity::epic) border = ImVec4(32 / 255.f, 24 / 255.f, 8 / 255.f, settings_noti_alpha);
+        if (tier == Rarity::legendary) border = ImVec4(42 / 255.f, 12 / 255.f, 23 / 255.f, settings_noti_alpha);
+        ImGui::PushStyleColor(ImGuiCol_Border, border);
         ImGui::PushStyleColor(ImGuiCol_WindowBg, get_notification_bg_rgba_safe());
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(255, 255, 255, settings_noti_alpha * 2));
-        if (is_rare_achievement) {
+        if (accented) {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
         }
 
@@ -1573,11 +1592,14 @@ void Steam_Overlay::build_notifications(float width, float height)
             if (is_achievement) {
                 const ImVec2 wnd_pos = ImGui::GetWindowPos();
                 const ImVec2 wnd_size = ImGui::GetWindowSize();
-                if (is_rare_achievement) {
-                    // Glowing gold border for the notification window (same effect as the
-                    // achievement list icon): 3 semi-transparent outer rings + a solid
-                    // bright inner line.  Outer rings go in the background draw list so
-                    // they can extend past the window bounds.
+                if (accented) {
+                    desktop_achievements::Highlight highlight{};
+                    const auto slide_ms = settings->overlay_appearance.notification_animation;
+                    if (tier == Rarity::legendary && slide_ms > 0) {
+                        highlight = desktop_achievements::legendary_highlight(
+                            static_cast<float>(elapsed_notif.count() - slide_ms), static_cast<float>(noti_duration.count()));
+                    }
+                    const float glow_alpha = tier == Rarity::legendary ? 145.0f + 65.0f * highlight.intensity : 180.0f;
                     const float inset = 2.0f;
                     const ImVec2 border_min(wnd_pos.x + inset, wnd_pos.y + inset);
                     const ImVec2 border_max(wnd_pos.x + wnd_size.x - inset, wnd_pos.y + wnd_size.y - inset);
@@ -1586,8 +1608,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                     const float step_px = 1.8f;
                     const float max_expand = step_px * (float)steps;
 
-                    // Use the foreground draw list with a clip rect that extends past
-                    // the window bounds, otherwise the window background clips the rings.
+                    // Include both the outer glow and the inner edge in the clip rect.
                     ImDrawList* dl = ImGui::GetWindowDrawList();
                     dl->PushClipRect(
                         ImVec2(wnd_pos.x - max_expand, wnd_pos.y - max_expand),
@@ -1598,18 +1619,13 @@ void Steam_Overlay::build_notifications(float width, float height)
                         const float expand = step_px * (float)i;
                         const ImVec2 lo(border_min.x - expand, border_min.y - expand);
                         const ImVec2 hi(border_max.x + expand, border_max.y + expand);
-                        const int a = (int)(180.0f * (1.0f - (float)(i - 1) / (float)steps) * settings_noti_alpha);
-                        dl->AddRect(lo, hi, IM_COL32(218, 165, 32, a), rounding + expand, 0, 2.0f);
+                        const int a = (int)(glow_alpha * (1.0f - (float)(i - 1) / (float)steps) * settings_noti_alpha);
+                        dl->AddRect(lo, hi, achievement_glow(tier, a), rounding + expand, 0, 2.0f);
                     }
+                    dl->AddRect(border_min, border_max, achievement_edge(tier, (int)(220.0f * settings_noti_alpha)),
+                                rounding, 0, 2.0f);
+                    draw_legendary_highlight(dl, border_min, border_max, rounding, highlight, settings_noti_alpha);
                     dl->PopClipRect();
-
-                    ImGui::GetWindowDrawList()->AddRect(
-                        border_min,
-                        border_max,
-                        IM_COL32(255, 215, 90, (int)(220.0f * settings_noti_alpha)),
-                        rounding,
-                        0,
-                        2.0f);
                 } else {
                     const float inset = 1.0f;
                     const ImVec2 inner_min(wnd_pos.x + inset, wnd_pos.y + inset);
@@ -1627,7 +1643,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                 }
             }
 
-            if (is_rare_achievement) {
+            if (tier == Rarity::epic) {
                 const float shimmer_duration_ms = 700.0f;
                 const float shimmer_delay_ms = 450.0f;
                 const float shimmer_elapsed_ms = static_cast<float>(
@@ -1660,7 +1676,7 @@ void Steam_Overlay::build_notifications(float width, float height)
 
         ImGui::End();
 
-        if (is_rare_achievement) {
+        if (accented) {
             ImGui::PopStyleVar();
         }
         ImGui::PopStyleColor(3);
@@ -2571,6 +2587,7 @@ void Steam_Overlay::render_main_window()
                 auto render_ach = [this](Overlay_Achievement &x) {
                     const bool achieved = x.achieved;
                     const bool hidden = x.hidden && !achieved;
+                    const auto tier = desktop_achievements::rarity(achieved, x.unlock_percentage);
 
                     // Load only the icon matching the current state.
                     // The other variant is loaded by the background pagination or on state change.
@@ -2594,11 +2611,11 @@ void Steam_Overlay::render_main_window()
                                 ImVec2(settings->overlay_appearance.icon_size, settings->overlay_appearance.icon_size)
                             );
 
-                            if (achieved && x.unlock_percentage >= 0.0f && x.unlock_percentage <= 10.0f) {
+                            if (tier != Rarity::common) {
                                 const ImVec2 icon_min = ImGui::GetItemRectMin();
                                 const ImVec2 icon_max = ImGui::GetItemRectMax();
                                 ImDrawList* dl = ImGui::GetWindowDrawList();
-                                // Glowing border: a solid gold inner line + a few semi-transparent
+                                // Glowing border: a solid inner line + a few semi-transparent
                                 // concentric outlines expanding outward, fading to transparent.
                                 const float rounding = settings->overlay_appearance.notification_rounding;
                                 const int   steps = 3;
@@ -2620,11 +2637,11 @@ void Steam_Overlay::render_main_window()
                                     ImVec2 lo(icon_min.x - expand, icon_min.y - expand);
                                     ImVec2 hi(icon_max.x + expand, icon_max.y + expand);
                                     int a = (int)(90.0f * (1.0f - (float)(i - 1) / (float)steps));
-                                    dl->AddRect(lo, hi, IM_COL32(218, 165, 32, a), rounding + expand, 0, 2.0f);
+                                    dl->AddRect(lo, hi, achievement_glow(tier, a), rounding + expand, 0, 2.0f);
                                 }
                                 // Solid bright inner line
                                 dl->AddRect(icon_min, icon_max,
-                                            IM_COL32(255, 215, 90, 220), rounding, 0, 2.0f);
+                                            achievement_edge(tier, 220), rounding, 0, 2.0f);
                                 dl->PopClipRect();
                             }
 
@@ -2643,8 +2660,9 @@ void Steam_Overlay::render_main_window()
                         char pct_buf[32];
                         snprintf(pct_buf, sizeof(pct_buf), "%.1f%%", display_pct);
                         ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(pct_buf).x);
-                        if (achieved && x.unlock_percentage <= 10.0f) {
-                            ImGui::TextColored(ImVec4(218.0f / 255.0f, 165.0f / 255.0f, 32.0f / 255.0f, 1.0f), "%s", pct_buf);
+                        if (tier != Rarity::common) {
+                            const ImU32 color = tier == Rarity::legendary ? achievement_edge(tier, 255) : achievement_glow(tier, 255);
+                            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s", pct_buf);
                         } else {
                             ImGui::TextDisabled("%s", pct_buf);
                         }
