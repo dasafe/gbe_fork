@@ -133,9 +133,15 @@ static void test_desktop_rarity()
 
     assert(legendary_highlight(-100, 6000).intensity == 0);
     assert(legendary_highlight(0, 6000).intensity == 0);
-    const auto peak = legendary_highlight(600, 6000);
+    const auto start = legendary_highlight(320, 6000);
+    assert(start.icon_flash == 1.0f && start.sparkle < 0.1f);
+    const auto peak = legendary_highlight(800, 6000);
     assert(peak.position == 0.5f && peak.intensity == 1.0f);
-    assert(legendary_highlight(1200, 6000).intensity == 0);
+    assert(peak.sparkle > peak.icon_flash);
+    const auto fade = legendary_highlight(1200, 6000);
+    assert(fade.intensity > 0 && fade.intensity < 1);
+    assert(fade.icon_flash == 0 && fade.sparkle == 0);
+    assert(legendary_highlight(1600, 6000).intensity == 0);
     assert(legendary_highlight(1800, 6000).intensity == 0);
     assert(legendary_highlight(150, 300).intensity == 1.0f);
     assert(legendary_highlight(300, 300).intensity == 0);

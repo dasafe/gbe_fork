@@ -16,17 +16,27 @@ constexpr Rarity rarity(bool unlocked, float percent)
 }
 
 struct Highlight {
-    float position{}, intensity{};
+    float position{}, intensity{}, icon_flash{}, sparkle{};
 };
 
-// One soft pulse during the stationary part of the toast. Short notifications
-// finish the effect before sliding out. Never extend the configured lifetime.
+constexpr float smooth_step(float t)
+{
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Start on the icon, sustain the light across the frame, then fade before exit.
 constexpr Highlight legendary_highlight(float elapsed_ms, float duration_ms)
 {
-    const float span = (std::min)(duration_ms, 1200.0f);
+    const float span = (std::min)(duration_ms, 1600.0f);
     if (elapsed_ms <= 0.0f || elapsed_ms >= span) return {};
     const float t = elapsed_ms / span;
-    return {t * t * (3.0f - 2.0f * t), 16.0f * t * t * (1.0f - t) * (1.0f - t)};
+    return {
+        smooth_step(t),
+        smooth_step(t / 0.24f) * smooth_step((1.0f - t) / 0.36f),
+        smooth_step(t / 0.20f) * smooth_step((0.55f - t) / 0.35f),
+        smooth_step((t - 0.18f) / 0.20f) * smooth_step((0.70f - t) / 0.32f)
+    };
 }
 
 // Heights vary with wrapping, icon availability, progress and the reveal button.
