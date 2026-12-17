@@ -5,6 +5,7 @@
 #include "overlay/vr_openvr_abi.h"
 #include "overlay/vr_toast_image.h"
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -34,6 +35,23 @@ class VROverlayBridge {
     std::vector<VRDashHitRect> hits;
     VRDashWidget drag = VRDashWidget::none;
     size_t page = 0;
+    VRDashView view{};
+    std::vector<VRDashboardEntry> history;
+    VRToastImageRequest preview_style{};
+    Clock::time_point panel_sample_until{};
+    uint32_t preview_duration = 3000;
+    bool refresh_preview = false;
+    std::vector<VRDashboardEntry> &rows() { return view.history ? history : entries; }
+    void load_visible_icons();
+    void set_style(VRToastImageRequest &request) const;
+    void remember(const VRToastImageRequest &request);
+    Clock::time_point last_pose{};
+    gbe_vr::HmdMatrix34_t filtered{};
+    VRToastAnchor last_anchor{};
+    bool last_facing{};
+    float last_width = -1, last_alpha = -1;
+    int previous_band = -1;
+    void stabilize(gbe_vr::HmdMatrix34_t &target, Clock::time_point now);
 
     bool valid() const;
     void probe();
@@ -48,7 +66,7 @@ class VROverlayBridge {
     void hide();
     void refresh_dashboard();
     void pump_input();
-    void activate(VRDashWidget widget);
+    void activate(VRDashWidget widget, size_t index);
     void slider(VRDashWidget id, float fraction);
     void preview(bool test);
     void leave_setup();
@@ -57,12 +75,14 @@ public:
     explicit VROverlayBridge(VROverlayConfig &config);
     ~VROverlayBridge();
     VRFont font, description_font;
+    std::function<bool(VRDashboardEntry &)> load_icon;
+    void ConfigurePreview(VRToastImageRequest style, uint32_t duration, VRLabels labels);
     bool IsActive() const { return valid() && (cfg.anchor == VRToastAnchor::dashboard_only ? dash != 0 : scene != 0); }
     bool HasDashboard() const { return dash && valid(); }
     bool WantsToast() const { return IsActive() || companion_only; }
     bool Busy() const { return IsActive() && visible == Scene::toast && cfg.anchor != VRToastAnchor::dashboard_only; }
     void Tick();
-    bool ShowAchievement(const VRToastImageRequest &request, uint32_t default_duration_ms);
+    bool ShowAchievement(VRToastImageRequest request, uint32_t default_duration_ms);
     void PushAchievementList(std::vector<VRDashboardEntry> list, const std::string &title);
     std::optional<VROverlayConfig> ConsumeSaveRequest();
     void SaveResult(bool success);

@@ -122,6 +122,15 @@ struct Canvas {
         size_t i = ((size_t)y * w + x) * 4;
         px[i] = r; px[i+1] = g; px[i+2] = b; px[i+3] = 255;
     }
+    void over(uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b, int alpha) {
+        if (x >= w || y >= h || !alpha) return;
+        auto *dst = px.data() + (size_t(y)*w+x)*4;
+        const int base = dst[3] * (255-alpha) / 255, total = base + alpha;
+        dst[0] = uint8_t((r * alpha + dst[0]*base) / total);
+        dst[1] = uint8_t((g * alpha + dst[1]*base) / total);
+        dst[2] = uint8_t((b * alpha + dst[2]*base) / total);
+        dst[3] = uint8_t(total);
+    }
     void rect_outline(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
                       uint32_t t, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
         if (t == 0) return;
@@ -181,91 +190,118 @@ struct Canvas {
                             blend_px(x + cx * scale + sx, y + cy * scale + sy, r, g, b);
         return x + 6 * scale;
     }
-    uint32_t text_w(const std::string &s, uint32_t scale) {
-        return (uint32_t)s.size() * 6 * scale;
-    }
-    void draw_text(const std::string &s, uint32_t x, uint32_t y, uint32_t scale, uint8_t r, uint8_t g, uint8_t b) {
-        for (char c : s) x = draw_char(c, x, y, scale, r, g, b);
-    }
 };
 
-// Measure and wrap Unicode code points, never individual UTF-8 bytes.
-// The atlas uses a 16px em. Keep the small embedded font as a fallback.
-bool draw_localized(Canvas *cv, const VRFont *font, const std::string &text,
-                    uint32_t x, uint32_t &y, uint32_t max_w, uint32_t scale,
-                    size_t max_lines, uint8_t r, uint8_t g, uint8_t b, uint32_t line_units = 9)
-{
-    const auto chars = utf8::utf8to32(utf8::replace_invalid(text));
-    auto glyph = [&](char32_t c) -> const VRGlyph * {
+// Font masks are baked once at VR_FONT_EM. Keep subpixel coverage when
+// resampling the same masks for both the wrist and the dashboard.
+struct Text {
+    const VRFont *font;
+    int px;
+
+    const VRGlyph *glyph(char32_t c) const {
         if (!font) return nullptr;
-        auto found = font->find(c);
-        return found == font->end() ? nullptr : &found->second;
-    };
-    auto advance = [&](char32_t c) {
-        const auto *gl = glyph(c);
-        return gl ? std::max(1u, uint32_t(gl->advance) * scale / 2) : 6 * scale;
-    };
-    bool complete = true;
-    size_t i = 0;
-    for (size_t line = 0; i < chars.size() && line < max_lines; ++line) {
-        size_t end = i, space = i;
-        uint32_t w = 0;
-        while (end < chars.size() && chars[end] != '\n') {
-            w += advance(chars[end]);
-            if (w > max_w) break;
-            if (chars[end] == ' ') space = end;
-            ++end;
+        const auto it = font->find(c);
+        return it == font->end() ? nullptr : &it->second;
+    }
+    int scaled(int n) const { return int(std::lround(float(n * px) / VR_FONT_EM)); }
+    int advance(char32_t c) const {
+        const auto *g = glyph(c);
+        return g ? std::max(1, scaled(g->advance)) : 6 * std::max(1, px / 8);
+    }
+    int spacing() const { return px + (px + 7) / 8; }
+
+    std::vector<std::u32string> wrap(const std::string &text, int width, size_t limit) const {
+        auto chars = utf8::utf8to32(utf8::replace_invalid(text));
+        chars.erase(std::remove(chars.begin(), chars.end(), U'\r'), chars.end());
+        std::vector<std::u32string> lines;
+        for (size_t i = 0; i < chars.size() && lines.size() < limit;) {
+            size_t end = i, space = i;
+            int w = 0;
+            while (end < chars.size() && chars[end] != U'\n') {
+                w += advance(chars[end]);
+                if (w > width && end > i) break;
+                if (chars[end] == U' ') space = end;
+                ++end;
+            }
+            if (space > i && end < chars.size() && chars[end] != U'\n' && chars[end] != U' ')
+                end = space;
+            lines.emplace_back(chars.substr(i, end - i));
+            i = end;
+            if (i < chars.size() && chars[i] == U'\n') ++i;
+            while (i < chars.size() && chars[i] == U' ') ++i;
+            if (i < chars.size() && lines.size() == limit) ellipsis(lines.back(), width);
         }
-        bool more = end < chars.size() && line + 1 == max_lines;
-        if (more) {
-            complete = false;
-            w = 3 * 6 * scale;
-            end = i;
-            while (end < chars.size() && chars[end] != '\n' && (w += advance(chars[end])) <= max_w) ++end;
-        } else if (space > i && end < chars.size() && chars[end] != '\n' && chars[end] != ' ') {
-            end = space;
+        return lines;
+    }
+    void ellipsis(std::u32string &line, int width) const {
+        int w = 3 * advance('.');
+        for (auto c : line) w += advance(c);
+        while (!line.empty() && w > width) {
+            w -= advance(line.back());
+            line.pop_back();
         }
-        if (!cv) i = end; // Measure with exactly the same wrapping as the draw pass.
-        uint32_t cx = x;
-        for (; i < end; ++i) {
-            const char32_t c = chars[i];
-            if (auto *gl = glyph(c)) {
-                for (int dy = 0; dy < gl->height * int(scale) / 2; ++dy) {
-                    for (int dx = 0; dx < gl->width * int(scale) / 2; ++dx) {
-                        auto alpha = gl->alpha[(dy * 2 / scale) * gl->width + dx * 2 / scale];
-                        if (alpha >= 80)
-                            cv->blend_px(cx + gl->left * int(scale) / 2 + dx,
-                                        y + gl->top * int(scale) / 2 + dy, r, g, b);
+        line += U"...";
+    }
+    void line(Canvas &cv, const std::u32string &s, int x, int y, uint32_t color, bool shadow = false) const {
+        const auto r = uint8_t(color >> 16), g = uint8_t(color >> 8), b = uint8_t(color);
+        for (const auto c : s) {
+            auto *gl = glyph(c);
+            if (!gl) {
+                cv.draw_char(c < 128 ? char(c) : '?', x, y, std::max(1, px / 8), r, g, b);
+            } else if (gl->width && gl->height) {
+                const int left = x + scaled(gl->left), top = y + scaled(gl->top);
+                const int w = scaled(gl->width), h = scaled(gl->height);
+                for (int j = 0; j < h; ++j) {
+                    const int sy = ((2*j+1) * gl->height * 128 / h) - 128;
+                    const int row = std::max(0, sy) / 256, fy = std::max(0, sy) % 256;
+                    const auto *a = gl->alpha.data() + row * gl->width;
+                    const auto *d = row+1 < gl->height ? a + gl->width : a;
+                    for (int i = 0; i < w; ++i) {
+                        const int sx = std::max(0, ((2*i+1) * gl->width * 128 / w) - 128);
+                        const int u = sx / 256, v = std::min(u+1, gl->width-1), fx = sx % 256;
+                        const int coverage = (((256-fx)*a[u] + fx*a[v]) * (256-fy) +
+                                              ((256-fx)*d[u] + fx*d[v]) * fy + 32768) >> 16;
+                        if (!coverage) continue;
+                        if (shadow) cv.over(left+i+2, top+j+3, 0, 0, 0, coverage / 2);
+                        cv.over(left+i, top+j, r, g, b, coverage);
                     }
                 }
-            } else {
-                cv->draw_char(c < 128 ? char(c) : '?', cx, y, scale, r, g, b);
             }
-            cx += advance(c);
+            x += advance(c);
         }
-        if (cv && more) cv->draw_text("...", cx, y, scale, r, g, b);
-        if (i < chars.size() && chars[i] == '\n') ++i;
-        while (i < chars.size() && chars[i] == ' ') ++i;
-        y += line_units * scale;
     }
-    return complete;
-}
+};
 
 } // namespace
 
 bool ComposeVRToastImage(const VRToastImageRequest &req, VRToastImage &out, const VRFont *font, const VRFont *description_font)
 {
     if (req.title.empty() && req.description.empty()) return false;
-
-    Canvas cv(VRToastImage::WIDTH, VRToastImage::HEIGHT);
-    const uint32_t W = cv.w, H = cv.h;
+    constexpr int W = VRToastImage::WIDTH, margin = 48, icon_box = 288;
+    const bool icon = req.icon_size && req.icon_size <= 16384 &&
+                      req.icon_rgba.size() == size_t(req.icon_size) * req.icon_size * 4;
+    const int text_x = icon ? margin + icon_box + 40 : margin;
+    const int text_w = W - text_x - margin;
+    const bool progress = req.for_progress && req.max_progress;
+    const int gap = req.title.empty() || req.description.empty() ? 0 : 10;
+    Text heading{font, int(84 * std::clamp(req.title_scale, .75f, 1.5f))};
+    Text body{description_font ? description_font : font, int(72 * std::clamp(req.description_scale, .75f, 1.5f))};
+    const int decoration = 2 * margin + gap + (progress ? 44 : 0);
+    const int available = VRToastImage::MAX_HEIGHT - decoration;
+    const auto titles = heading.wrap(req.title, text_w, req.description.empty() ? available / heading.spacing() : 3);
+    const int title_h = int(titles.size()) * heading.spacing();
+    const auto lines = body.wrap(req.description, text_w, (available - title_h) / body.spacing());
+    const int used = decoration + title_h + int(lines.size()) * body.spacing();
+    out.height = std::max(VRToastImage::HEIGHT, uint32_t(used));
+    const auto H = out.height;
+    Canvas cv(W, H);
     // Draw nested rounded rectangles from the outside in. Four translucent
     // rings surround the gold frame, as on the desktop.
     auto channel = [](float c) { return uint8_t(std::clamp(c, 0.0f, 1.0f) * 255 + 0.5f); };
     const auto *bg = req.background;
     const auto alpha = channel(bg[3]);
-    const uint32_t inset = req.rare ? 36 : 0;
-    const float radius = std::clamp(req.rounding, 0.0f, 32.0f) * 6;
+    const uint32_t inset = req.rare ? 27 : 0;
+    const float radius = std::clamp(req.rounding, 0.0f, 32.0f) * 4.5f;
     auto layer = [&](uint32_t gap, float round, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
         for (uint32_t y = gap; y < H - gap; ++y) {
             const float dy = std::max(0.0f, round - (std::min(y, H - 1 - y) - gap + 0.5f));
@@ -275,56 +311,32 @@ bool ComposeVRToastImage(const VRToastImageRequest &req, VRToastImage &out, cons
     };
     if (req.rare) {
         for (int ring = 4; ring > 0; --ring)
-            layer(inset - ring * 9, radius + ring * 9, 218, 165, 32, (5 - ring) * 45 * alpha / 255);
+            layer(inset - ring * 6, radius + ring * 6, 218, 165, 32, (5 - ring) * 45 * alpha / 255);
         layer(inset, radius, 255, 215, 90, 220 * alpha / 255);
     } else {
         layer(inset, radius, 255, 255, 255, 209 * alpha / 255);
     }
     layer(inset + 8, std::max(0.0f, radius - 8), channel(bg[0]), channel(bg[1]), channel(bg[2]), alpha);
 
-    constexpr uint32_t margin = 60, icon_box = 392;
-    const bool icon = req.icon_size > 0 && req.icon_size <= 16384 &&
-                      req.icon_rgba.size() == size_t(req.icon_size) * req.icon_size * 4;
-    if (icon) {
+    if (icon)
         cv.blit_rgba(margin, (H - icon_box) / 2, icon_box, icon_box,
                      reinterpret_cast<const uint8_t *>(req.icon_rgba.data()), req.icon_size, req.icon_size);
+    int y = margin + (int(H) - used) / 2;
+    for (const auto &line : titles) {
+        heading.line(cv, line, text_x, y, 0xffffff, true);
+        y += heading.spacing();
     }
-
-    // Match the desktop's text-only layout if there is no icon. Choose the
-    // largest readable pair that fits, reserving a separate progress row.
-    const uint32_t text_x = icon ? margin + icon_box + 52 : margin;
-    const uint32_t text_max_w = W - text_x - margin;
-    const bool progress = req.for_progress && req.max_progress > 0;
-    const uint32_t height = H - 2 * margin - (progress ? 56 : 0);
-    const uint32_t gap = req.title.empty() || req.description.empty() ? 0 : 8;
-    auto layout = [&](Canvas *target, uint32_t &y, uint32_t scale) {
-        const auto start = y;
-        // At the minimum size, fit two title lines and three description
-        // lines above the bar without shrinking the glyphs further.
-        const uint32_t line_units = scale == 9 ? 8 : 9;
-        const auto title_lines = req.description.empty() ? height / (line_units * (scale + 2)) : 2u;
-        bool full = draw_localized(target, font, req.title, text_x, y, text_max_w,
-                                   scale + 2, title_lines, 255, 255, 255, line_units);
-        y += gap;
-        const auto lines = (height - (y - start)) / (line_units * scale);
-        return draw_localized(target, description_font ? description_font : font, req.description, text_x, y, text_max_w,
-                              scale, lines, 241, 244, 249, line_units) && full;
-    };
-    uint32_t scale = 12, used;
-    for (;;) {
-        used = 0;
-        if (layout(nullptr, used, scale) || scale == 9) break;
-        --scale;
+    y += gap;
+    for (const auto &line : lines) {
+        body.line(cv, line, text_x, y, 0xf1f4f9, true);
+        y += body.spacing();
     }
-    uint32_t y = margin + (height - used) / 2;
-    layout(&cv, y, scale);
 
     if (progress) {
         uint32_t bx0 = text_x, bx1 = W - 64;
-        uint32_t by0 = H - margin - 36, by1 = H - margin;
+        uint32_t by0 = H - margin - 28, by1 = H - margin;
         cv.rect(bx0, by0, bx1, by1, 20, 22, 30, 255);
-        float f = (float)req.progress / (float)req.max_progress;
-        if (f < 0) f = 0; if (f > 1) f = 1;
+        const float f = std::min(1.0f, float(req.progress) / req.max_progress);
         uint32_t fill = bx0 + (uint32_t)((bx1 - bx0) * f);
         if (fill > bx0) cv.rect(bx0, by0, fill, by1, 70, 140, 220, 255);
     }
@@ -336,218 +348,177 @@ bool ComposeVRToastImage(const VRToastImageRequest &req, VRToastImage &out, cons
     return true;
 }
 
-// --- Dashboard tab UI (views + software widgets) ---------------------------
-// Canvas coordinates: top-left origin, 1024x1024. Hit rects recorded here
-// are matched against laser mouse events (GL bottom-left origin) by the
-// bridge, which flips Y.
+namespace {
+using Widget = VRDashWidget;
+struct Panel {
+    Canvas cv{VRDashboardImage::WIDTH, VRDashboardImage::HEIGHT};
+    const VRFont *font;
+    std::vector<VRDashHitRect> *hits;
 
-static const char *kDashAnchorNames[] = {
-    "Left wrist", "Right wrist", "Head", "Chest", "Dash only"
+    void label(const std::string &text, int x, int y, int width, int px = 30,
+               uint32_t color = 0xf0f4fc, const VRFont *custom = nullptr) {
+        Text type{custom ? custom : font, px};
+        auto lines = type.wrap(text, width, 1);
+        if (!lines.empty()) type.line(cv, lines.front(), x, y, color);
+    }
+    void hit(Widget id, int x, int y, int w, int h, size_t index = 0) {
+        if (hits) hits->push_back({id, uint32_t(x), uint32_t(y), uint32_t(x+w), uint32_t(y+h), index});
+    }
+    void button(Widget id, const std::string &text, int x, int y, int w, bool active = false) {
+        cv.rect(x,y,x+w,y+62, active ? 53 : 42,active ? 92 : 54,active ? 133 : 76,255);
+        if (active) cv.rect(x,y+58,x+w,y+62,99,192,255,255);
+        label(text,x+14,y+15,w-28,28);
+        hit(id,x,y,w,62);
+    }
+    Panel(const VRFont *f, std::vector<VRDashHitRect> *h, const VRLabels &t, Widget active) : font(f), hits(h) {
+        if (hits) hits->clear();
+        cv.fill(19,25,38,255);
+        button(Widget::tab_achievements,t.achievements,36,32,300,active==Widget::tab_achievements);
+        button(Widget::tab_setup,t.settings,362,32,300,active==Widget::tab_setup);
+        button(Widget::tab_history,t.history,688,32,300,active==Widget::tab_history);
+    }
+    void slider(Widget id, int y, const std::string &label_text, float value, float lo, float hi, const char *format) {
+        label(label_text,44,y+7,280,26);
+        cv.rect(332,y+17,814,y+25,68,81,104,255);
+        const int at = 332 + int(482 * std::clamp((value-lo)/(hi-lo),0.f,1.f));
+        cv.rect(332,y+17,at,y+25,78,158,225,255);
+        cv.rect(at-8,y+5,at+8,y+37,164,215,255,255);
+        hit(id,332,y,482,43);
+        char buf[64]{};
+        std::snprintf(buf,sizeof(buf),format,double(value));
+        label(buf,836,y+7,154,25,0xaccfee);
+    }
+    void check(Widget id, const std::string &name, int x, int y, bool on) {
+        cv.rect_outline(x,y+7,x+30,y+37,2,130,152,181,255);
+        if (on) cv.rect(x+6,y+13,x+24,y+31,94,189,255,255);
+        label(name,x+44,y+7,402,26);
+        hit(id,x,y,452,46);
+    }
+    void progress(const VRDashboardEntry &e, int x, int y, int width) {
+        if (!e.max_progress) return;
+        cv.rect(x,y,x+width,y+9,66,79,98,255);
+        const auto n = e.achieved ? e.max_progress : std::min(e.max_progress,e.progress);
+        cv.rect(x,y,x+uint64_t(width)*n/e.max_progress,y+9,88,174,238,255);
+    }
+    void icon(const VRDashboardEntry &e, int x, int y, int side) {
+        cv.rect(x,y,x+side,y+side,30,39,55,255);
+        if (e.icon_size && e.icon_rgba.size() == size_t(e.icon_size)*e.icon_size*4)
+            cv.blit_rgba(x,y,side,side,reinterpret_cast<const uint8_t *>(e.icon_rgba.data()),e.icon_size,e.icon_size);
+        else
+            label(e.hidden ? "?" : (e.achieved ? "+" : "-"),x+side/3,y+side/4,side/2,side/2,0xaec4da);
+        if (e.rare) cv.rect_outline(x,y,x+side,y+side,4,255,205,83,255);
+    }
+    void sample(const VRDashView &view) {
+        const auto &image = *view.panel_sample;
+        const auto height = image.height * 944 / image.WIDTH;
+        cv.blit_rgba(40, 480-height/2, 944, height, image.rgba.data(), image.WIDTH, image.height);
+        button(Widget::back,view.labels.close,36,922,300);
+    }
+    void finish(VRDashboardImage &out, bool flip) {
+        if (flip) cv.flip_y();
+        out.rgba = std::move(cv.px);
+    }
 };
-
-// Tab headers shared by both dashboard views. Records tab hit rects.
-static void draw_dash_tabs(Canvas &cv, bool achievements_active, std::vector<VRDashHitRect> *hits)
-{
-    const uint32_t y = 44, h = 52;
-    struct Tab { const char *label; VRDashWidget id; bool active; };
-    Tab tabs[] = {
-        {"Achievements", VRDashWidget::tab_achievements, achievements_active},
-        {"Toast Setup", VRDashWidget::tab_setup, !achievements_active},
-    };
-    uint32_t x = 48;
-    for (const auto &t : tabs) {
-        uint32_t tw = cv.text_w(t.label, 3) + 48;
-        if (t.active) {
-            cv.rect(x, y, x + tw, y + h, 218, 165, 32, 255);
-            cv.draw_text(t.label, x + 24, y + 14, 3, 20, 22, 30);
-        } else {
-            cv.rect_outline(x, y, x + tw, y + h, 3, 120, 124, 140, 255);
-            cv.draw_text(t.label, x + 24, y + 14, 3, 170, 170, 180);
-        }
-        if (hits) hits->push_back(VRDashHitRect{t.id, x, y, x + tw, y + h});
-        x += tw + 24;
-    }
-    cv.rect(48, y + h + 12, cv.w - 48, y + h + 16, 80, 84, 100, 255);
 }
 
-struct DashSliderDraw {
-    VRDashWidget id;
-    const char *label;
-    float min_v, max_v, value;
-    const char *value_text; // pre-formatted
-};
-
-// y = top of the 62px row. Bar + knob + value; hit covers the bar column.
-static void draw_dash_slider(Canvas &cv, uint32_t y, const DashSliderDraw &s, std::vector<VRDashHitRect> &hits)
+bool ComposeVRDashboardSetupImage(const VROverlayConfig &setup, const std::string &header,
+                                  VRDashboardImage &out, std::vector<VRDashHitRect> &hits,
+                                  bool flip_y, const VRFont *font, const VRDashView &view)
 {
-    cv.draw_text(s.label, 48, y + 8, 3, 220, 220, 230);
-    const uint32_t bx0 = 380, bx1 = 830, by = y + 14, bh = 12;
-    cv.rect(bx0, by, bx1, by + bh, 20, 22, 30, 255);
-    float f = (s.value - s.min_v) / (s.max_v - s.min_v);
-    if (f < 0) f = 0; if (f > 1) f = 1;
-    uint32_t kx = bx0 + (uint32_t)((bx1 - bx0) * f);
-    if (kx < bx0 + 8) kx = bx0 + 8;
-    if (kx > bx1 - 8) kx = bx1 - 8;
-    cv.rect(kx - 8, by - 8, kx + 8, by + bh + 8, 218, 165, 32, 255);
-    cv.draw_text(s.value_text, 850, y + 8, 3, 255, 255, 255);
-    hits.push_back(VRDashHitRect{s.id, bx0, y - 6, bx1, y + 50});
-}
-
-static void draw_dash_check(Canvas &cv, uint32_t y, const char *label, bool on, VRDashWidget id, std::vector<VRDashHitRect> &hits)
-{
-    cv.rect_outline(48, y + 6, 48 + 26, y + 32, 3, 150, 150, 160, 255);
-    if (on) cv.rect(48 + 5, y + 11, 48 + 21, y + 27, 218, 165, 32, 255);
-    cv.draw_text(label, 92, y + 8, 3, 220, 220, 230);
-    uint32_t xe = 92 + cv.text_w(label, 3) + 20;
-    hits.push_back(VRDashHitRect{id, 48, y, xe, y + 44});
-}
-
-static void draw_dash_button(Canvas &cv, uint32_t x, uint32_t y, const char *label, VRDashWidget id, std::vector<VRDashHitRect> &hits)
-{
-    uint32_t tw = cv.text_w(label, 3) + 56, h = 52;
-    cv.rect(x, y, x + tw, y + h, 48, 52, 66, 255);
-    cv.rect_outline(x, y, x + tw, y + h, 3, 218, 165, 32, 255);
-    cv.draw_text(label, x + 28, y + 14, 3, 255, 255, 255);
-    hits.push_back(VRDashHitRect{id, x, y, x + tw, y + h});
-}
-
-bool ComposeVRDashboardSetupImage(const VROverlayConfig &setup,
-                                  const std::string &header,
-                                  VRDashboardImage &out,
-                                  std::vector<VRDashHitRect> &hits,
-                                  bool flip_y)
-{
-    Canvas cv(VRDashboardImage::WIDTH, VRDashboardImage::HEIGHT);
-    cv.fill(31, 36, 51, 255);
-    cv.rect_outline(2, 2, cv.w - 2, cv.h - 2, 4, 255, 255, 255, 120);
-
-    draw_dash_tabs(cv, false, &hits);
-
-    uint32_t y = 148;
-    cv.draw_text(header.empty() ? "Toast Setup" : header, 48, y, 3, 150, 150, 160);
-    y += 52;
-
-    // Anchor cycler row.
-    {
-        cv.draw_text("Anchor", 48, y + 8, 3, 220, 220, 230);
-        int a = static_cast<int>(setup.anchor);
-        std::string cap = std::string("< ") + kDashAnchorNames[a] + " >";
-        draw_dash_button(cv, 380, y, cap.c_str(), VRDashWidget::anchor_cycle, hits);
-        y += 62;
+    const auto &t = view.labels;
+    Panel ui(font,&hits,t,Widget::tab_setup);
+    if (view.panel_sample) {
+        ui.sample(view);
+        ui.finish(out,flip_y);
+        return true;
     }
-
-    char buf[6][32];
-    snprintf(buf[0], sizeof(buf[0]), "%.2f", setup.width_m);
-    snprintf(buf[1], sizeof(buf[1]), "%+.2f", setup.offset_x);
-    snprintf(buf[2], sizeof(buf[2]), "%+.2f", setup.offset_y);
-    snprintf(buf[3], sizeof(buf[3]), "%+.2f", setup.offset_z);
-    snprintf(buf[4], sizeof(buf[4]), "%.0f", setup.tilt_deg);
-    if (setup.duration_sec <= 0.0f) snprintf(buf[5], sizeof(buf[5]), "auto");
-    else snprintf(buf[5], sizeof(buf[5]), "%.1f s", setup.duration_sec);
-
-    DashSliderDraw sliders[] = {
-        {VRDashWidget::slider_size, "Size (m)", 0.08f, 0.30f, setup.width_m, buf[0]},
-        {VRDashWidget::slider_ox, "Offset X", -0.5f, 0.5f, setup.offset_x, buf[1]},
-        {VRDashWidget::slider_oy, "Offset Y", -0.5f, 0.5f, setup.offset_y, buf[2]},
-        {VRDashWidget::slider_oz, "Offset Z", -0.5f, 0.5f, setup.offset_z, buf[3]},
-        {VRDashWidget::slider_tilt, "Tilt", 0.0f, 90.0f, setup.tilt_deg, buf[4]},
-        {VRDashWidget::slider_duration, "Duration", -1.0f, 15.0f, setup.duration_sec, buf[5]},
-    };
-    for (const auto &s : sliders) {
-        if (s.id == VRDashWidget::slider_tilt) {
-            draw_dash_check(cv, y, "Face headset", setup.face_user, VRDashWidget::check_face_user, hits);
-            if (!setup.face_user) {
-                auto manual = s;
-                manual.label = "";
-                draw_dash_slider(cv, y, manual, hits);
-            }
-        } else
-            draw_dash_slider(cv, y, s, hits);
-        y += 62;
-    }
-
-    draw_dash_check(cv, y, "Suppress desktop toast in VR", setup.suppress_desktop_achievements, VRDashWidget::check_suppress, hits);
-    y += 52;
-    draw_dash_check(cv, y, "Fall back to head if untracked", setup.fallback_to_head, VRDashWidget::check_fallback, hits);
-    y += 52;
-    draw_dash_check(cv, y, "Flip image vertically", setup.flip_image_y, VRDashWidget::check_flip, hits);
-    y += 62;
-
-    draw_dash_button(cv, 48, y, "Test toast", VRDashWidget::test_toast, hits);
-    {
-        uint32_t tw = cv.text_w("Test toast", 3) + 56;
-        draw_dash_button(cv, 48 + tw + 24, y, "Save", VRDashWidget::save, hits);
-    }
-    cv.draw_text(setup.anchor == VRToastAnchor::dashboard_only ? "Dashboard only" : "Preview live", 560, y + 14, 3, 150, 150, 160);
-
-    if (flip_y) cv.flip_y();
-
-    out.rgba = std::move(cv.px);
+    const std::string anchors[] = {t.left,t.right,t.head,t.chest,t.panel};
+    const std::string samples[] = {t.normal,t.rare,t.progress,t.long_text,t.real};
+    ui.button(Widget::anchor_cycle, anchors[size_t(setup.anchor)] + "  >", 36,116,456);
+    ui.button(Widget::sample, samples[size_t(view.sample)] + "  >", 516,116,472);
+    ui.slider(Widget::slider_size,190,t.width,setup.width_m,.08f,.30f,"%.2f m");
+    ui.slider(Widget::slider_ox,236,"X",setup.offset_x,-.5f,.5f,"%+.2f m");
+    ui.slider(Widget::slider_oy,282,"Y",setup.offset_y,-.5f,.5f,"%+.2f m");
+    ui.slider(Widget::slider_oz,328,"Z",setup.offset_z,-.5f,.5f,"%+.2f m");
+    ui.slider(Widget::slider_title,374,t.title,setup.title_scale,.75f,1.5f,"%.2fx");
+    ui.slider(Widget::slider_description,420,t.description,setup.description_scale,.75f,1.5f,"%.2fx");
+    ui.slider(Widget::slider_smoothing,466,t.smoothing,setup.smoothing_ms,0,150,"%.0f ms");
+    ui.slider(Widget::slider_duration,512,t.duration,setup.duration_sec,-1,15,setup.duration_sec<=0 ? "Auto" : "%.1f s");
+    if (!setup.face_user) ui.slider(Widget::slider_tilt,558,t.tilt,setup.tilt_deg,0,90,"%.0f");
+    ui.check(Widget::check_face_user,t.face,44,612,setup.face_user);
+    ui.check(Widget::check_angular,t.angular,522,612,setup.angular_size);
+    ui.check(Widget::check_fallback,t.fallback,44,665,setup.fallback_to_head);
+    ui.check(Widget::check_flip,t.flip,522,665,setup.flip_image_y);
+    ui.check(Widget::check_suppress,t.suppress,44,718,setup.suppress_desktop_achievements);
+    ui.button(Widget::test_toast,t.test,36,796,290,true);
+    ui.button(Widget::save,t.save,344,796,270);
+    ui.label(header,44,900,930,32,0xb9dbff);
+    ui.finish(out,flip_y);
     return true;
 }
 
-bool ComposeVRDashboardImage(const std::vector<VRDashboardEntry> &entries,
-                             const std::string &header,
-                             VRDashboardImage &out,
-                             bool flip_y,
-                             std::vector<VRDashHitRect> *hits,
-                             size_t page, const VRFont *font)
+bool ComposeVRDashboardImage(const std::vector<VRDashboardEntry> &entries, const std::string &header,
+                             VRDashboardImage &out, bool flip_y, std::vector<VRDashHitRect> *hits,
+                             size_t page, const VRFont *font, const VRDashView &view)
 {
-    Canvas cv(VRDashboardImage::WIDTH, VRDashboardImage::HEIGHT);
-    cv.fill(31, 36, 51, 255);
-    cv.rect_outline(2, 2, cv.w - 2, cv.h - 2, 4, 255, 255, 255, 120);
-
-    draw_dash_tabs(cv, true, hits);
-
-    uint32_t y = 148;
-    cv.draw_text(header.empty() ? "GSE Achievements" : header, 48, y, 4, 255, 255, 255);
-    y += 7 * 4 + 24;
-    cv.rect(48, y, cv.w - 48, y + 4, 80, 84, 100, 255);
-    y += 28;
-
-    if (entries.empty()) {
-        cv.draw_text("No achievements yet.", 48, y, 3, 160, 160, 170);
-        cv.draw_text("Unlock one in-game and it", 48, y + 7 * 3 + 10, 3, 160, 160, 170);
-        cv.draw_text("will show up here.", 48, y + 2 * (7 * 3 + 10), 3, 160, 160, 170);
-        if (flip_y) cv.flip_y();
-        out.rgba = std::move(cv.px);
-        return true;
-    }
-
-    const uint32_t row_h = 7 * 3 + 12;
-    const size_t pages = (entries.size() - 1) / VR_PAGE_SIZE + 1;
-    page = std::min(page, pages - 1);
-    const auto first = page * VR_PAGE_SIZE;
-    for (size_t i = first; i < std::min(entries.size(), first + VR_PAGE_SIZE); ++i) {
-        const auto &e = entries[i];
-        // Marker box: gold filled when unlocked (+bright edge if rare),
-        // gray outline when locked.
-        if (e.achieved) {
-            cv.rect(48, y + 4, 48 + 22, y + 26, 218, 165, 32, 255);
-            if (e.rare) cv.rect_outline(48, y + 4, 48 + 22, y + 26, 3, 255, 215, 90, 255);
-        } else {
-            cv.rect_outline(48, y + 4, 48 + 22, y + 26, 3, 130, 130, 140, 255);
+    const auto &t = view.labels;
+    Panel ui(font,hits,t,view.history ? Widget::tab_history : Widget::tab_achievements);
+    if (view.panel_sample) {
+        ui.sample(view);
+    } else if (view.selected < entries.size()) {
+        const auto &e = entries[view.selected];
+        ui.icon(e,40,130,158);
+        ui.label(e.achieved ? t.unlocked : t.locked,224,142,450,34,e.achieved ? 0x9fe5bb : 0xb9c7d7);
+        ui.label((e.rare ? t.rare+"  " : "")+e.detail,690,142,300,30,e.rare ? 0xffd76c : 0xc3d2e7);
+        ui.label(e.date,224,199,745,29,0xb9c7d7);
+        if (e.max_progress) {
+            ui.progress(e,224,269,520);
+            ui.label(std::to_string(e.achieved ? e.max_progress : e.progress)+"/"+std::to_string(e.max_progress),
+                     765,257,220,24);
         }
-        auto title_y = y;
-        const auto available = 870u - std::min(800u, cv.text_w(e.detail, 3));
-        const auto shade = e.achieved ? 255 : 150;
-        draw_localized(&cv, font, e.title, 88, title_y, available, 3, 1, shade, shade, e.achieved ? 255 : 160);
-        if (!e.detail.empty()) {
-            uint32_t dw = cv.text_w(e.detail, 3);
-            uint8_t dr = e.rare ? 255 : 150, dg = e.rare ? 215 : 150, db = e.rare ? 90 : 160;
-            cv.draw_text(e.detail, cv.w - 48 - dw, y, 3, dr, dg, db);
+        // Paginate the complete title and body, including manual line breaks.
+        Text title{font,42}, body{view.body ? view.body : font,36};
+        auto titles = title.wrap(e.title,926,SIZE_MAX);
+        auto lines = body.wrap(e.description,926,SIZE_MAX);
+        constexpr size_t rows = 11;
+        const auto pages = std::max<size_t>(1,(titles.size()+lines.size()+rows-1)/rows);
+        const auto part = std::min(view.detail_page,pages-1);
+        for (size_t n=0; n<rows; ++n) {
+            const size_t i = part*rows+n;
+            const int y = 320+int(n)*51;
+            if (i<titles.size()) title.line(ui.cv,titles[i],48,y,0xffffff);
+            else if (i-titles.size()<lines.size()) body.line(ui.cv,lines[i-titles.size()],48,y,0xc3d2e7);
         }
-        y += row_h;
+        ui.button(Widget::back,t.close,36,922,238);
+        if (part) ui.button(Widget::previous_detail,"<",302,922,88);
+        if (pages>1) ui.label(std::to_string(part+1)+" / "+std::to_string(pages),416,940,140,26);
+        if (part+1<pages) ui.button(Widget::next_detail,">",564,922,88);
+        if (!e.hidden) ui.button(Widget::test_toast,t.test,680,922,308,true);
+    } else if (entries.empty()) {
+        ui.label(view.history ? t.empty : t.achievements+"  (0)",48,146,928,36);
+    } else {
+        const size_t pages = (entries.size()-1)/VR_PAGE_SIZE+1;
+        page = std::min(page,pages-1);
+        const auto first = page*VR_PAGE_SIZE;
+        ui.label(view.history ? t.history : header,42,120,940,32,0xa9d7ff);
+        for (size_t i=first; i<std::min(entries.size(),first+VR_PAGE_SIZE); ++i) {
+            const auto &e = entries[i];
+            const int y = 174+int(i-first)*121;
+            ui.cv.rect(36,y,988,y+112,32,42,60,255);
+            ui.icon(e,48,y+10,92);
+            ui.label(e.title,162,y+12,654,32,e.achieved ? 0xffffff : 0xb7c5d9);
+            ui.label(e.detail,830,y+14,145,27,e.rare ? 0xffd76c : 0xb4cbe6);
+            ui.label(e.description,162,y+55,806,26,0xb0c3d9,view.body);
+            ui.progress(e,162,y+94,800);
+            ui.hit(Widget::entry,36,y,952,112,i);
+        }
+        if (pages>1) {
+            ui.label(std::to_string(page+1)+" / "+std::to_string(pages),450,940,170);
+            if (page) ui.button(Widget::previous_page,"<",36,922,190);
+            if (page+1<pages) ui.button(Widget::next_page,">",798,922,190);
+        }
     }
-    if (pages > 1) {
-        cv.draw_text(std::to_string(page + 1) + " / " + std::to_string(pages), 400, 936, 3, 220, 220, 230);
-        if (hits && page) draw_dash_button(cv, 48, 920, "Previous", VRDashWidget::previous_page, *hits);
-        if (hits && page + 1 < pages) draw_dash_button(cv, 810, 920, "Next", VRDashWidget::next_page, *hits);
-    }
-
-    if (flip_y) cv.flip_y();
-
-    out.rgba = std::move(cv.px);
+    ui.finish(out,flip_y);
     return true;
 }
 
@@ -566,8 +537,8 @@ static bool encode_png_mem(const uint8_t *rgba, uint32_t w, uint32_t h,
 
 bool EncodeVRToastPNG(const VRToastImage &img, std::vector<uint8_t> &out_png)
 {
-    if (img.rgba.size() != (size_t)VRToastImage::WIDTH * VRToastImage::HEIGHT * 4) return false;
-    return encode_png_mem(img.rgba.data(), VRToastImage::WIDTH, VRToastImage::HEIGHT, out_png);
+    if (img.rgba.size() != (size_t)VRToastImage::WIDTH * img.height * 4) return false;
+    return encode_png_mem(img.rgba.data(), VRToastImage::WIDTH, img.height, out_png);
 }
 
 bool EncodeVRDashboardPNG(const VRDashboardImage &img, std::vector<uint8_t> &out_png)

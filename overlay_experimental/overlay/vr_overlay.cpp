@@ -115,6 +115,10 @@ void VROverlayBridge::close_native()
     if (scene && valid()) overlay->DestroyOverlay(scene);
     if (dash && valid()) overlay->DestroyOverlay(dash);
     scene = dash = thumbnail = token = 0;
+    last_pose = {};
+    last_width = last_alpha = -1;
+    original.rgba.clear();
+    view.panel_sample.reset();
     overlay = nullptr;
     system = nullptr;
     visible = Scene::hidden;
@@ -251,13 +255,80 @@ static bool face_headset(gbe_vr::HmdMatrix34_t &panel, const gbe_vr::HmdMatrix34
     return true;
 }
 
+namespace {
+using Pose = gbe_vr::HmdMatrix34_t;
+
+// Rigid A^-1 B. Filtering in headset space prevents a controller roll from
+// rotating the filter itself and gives both tracking devices a common frame.
+Pose relative_pose(const Pose &a, const Pose &b)
+{
+    Pose out{};
+    for (int i=0; i<3; ++i)
+        for (int j=0; j<4; ++j)
+            for (int k=0; k<3; ++k)
+                out.m[i][j] += a.m[k][i] * (b.m[k][j] - (j==3 ? a.m[k][3] : 0));
+    return out;
+}
+
+Pose compose_pose(const Pose &a, const Pose &b)
+{
+    Pose out{};
+    for (int i=0; i<3; ++i) {
+        out.m[i][3] = a.m[i][3];
+        for (int j=0; j<4; ++j)
+            for (int k=0; k<3; ++k) out.m[i][j] += a.m[i][k] * b.m[k][j];
+    }
+    return out;
+}
+}
+
+void VROverlayBridge::stabilize(Pose &target, Clock::time_point now)
+{
+    const float dt = std::chrono::duration<float, std::milli>(now-last_pose).count();
+    if (cfg.smoothing_ms > 0 && last_pose != Clock::time_point{} && dt < 250 &&
+        last_anchor == cfg.anchor && last_facing == cfg.face_user) {
+        const float k = 1.f - std::exp(-dt / cfg.smoothing_ms);
+        Pose m = filtered;
+        for (int i=0; i<3; ++i)
+            for (int j=0; j<4; ++j)
+                m.m[i][j] += k * (target.m[i][j] - m.m[i][j]);
+        // Rebuild an orthonormal basis so interpolation never scales or shears text.
+        auto normalize = [&](int col) {
+            float n = 0;
+            for (const auto &row : m.m) n += row[col]*row[col];
+            if (n < 1e-6f || !std::isfinite(n)) return false;
+            for (auto &row : m.m) row[col] /= std::sqrt(n);
+            return true;
+        };
+        auto cross = [&](int dst, int a, int b) {
+            for (int i=0; i<3; ++i) {
+                const auto &u = m.m[(i+1)%3], &v = m.m[(i+2)%3];
+                m.m[i][dst] = u[a]*v[b] - u[b]*v[a];
+            }
+        };
+        cross(0,1,2);
+        if (normalize(0) && normalize(2)) {
+            cross(1,2,0);
+            target = m;
+        }
+    }
+    filtered = target;
+    last_pose = now;
+    last_anchor = cfg.anchor;
+    last_facing = cfg.face_user;
+}
+
 bool VROverlayBridge::apply_anchor()
 {
     if (!scene || !valid() || cfg.anchor == VRToastAnchor::dashboard_only) return false;
-    auto anchor = cfg.anchor;
+    const auto anchor = cfg.anchor;
     auto device = gbe_vr::k_HmdIndex;
     auto matrix = build_anchor_matrix(anchor, cfg.offset_x, cfg.offset_y, cfg.offset_z, cfg.tilt_deg);
+    const auto now = Clock::now();
+    float width = cfg.width_m;
     if (anchor == VRToastAnchor::left_wrist || anchor == VRToastAnchor::right_wrist) {
+        Pose hand_in_head{};
+        bool have_pose = false;
         if (system) {
             const auto role = anchor == VRToastAnchor::left_wrist ?
                 gbe_vr::ControllerRole_LeftHand : gbe_vr::ControllerRole_RightHand;
@@ -267,28 +338,43 @@ bool VROverlayBridge::apply_anchor()
                 system->GetDeviceToAbsoluteTrackingPose(1, 0, poses, index + 1);
                 const auto &hand = poses[index];
                 const auto &head = poses[gbe_vr::k_HmdIndex];
+                have_pose = hand.connected && hand.valid && head.valid && head.connected;
                 if (hand.connected && hand.valid && (!cfg.face_user ||
-                    (head.valid && head.connected && face_headset(matrix, hand.transform, head.transform))))
+                    (have_pose && face_headset(matrix, hand.transform, head.transform)))) {
                     device = index;
+                    if (have_pose) hand_in_head = relative_pose(head.transform, hand.transform);
+                }
             }
         }
-        if (device == gbe_vr::k_HmdIndex) {
-            if (!cfg.fallback_to_head) return false;
-            matrix = build_anchor_matrix(VRToastAnchor::head, cfg.offset_x, cfg.offset_y, cfg.offset_z, cfg.tilt_deg);
-        }
-    }
+        const bool fallback = device == gbe_vr::k_HmdIndex;
+        if (fallback && !cfg.fallback_to_head) return false;
+        if (fallback || have_pose) {
+            auto panel = fallback ?
+                build_anchor_matrix(VRToastAnchor::head, cfg.offset_x, cfg.offset_y, cfg.offset_z, cfg.tilt_deg) :
+                compose_pose(hand_in_head, matrix);
+            stabilize(panel, now);
+            if (cfg.angular_size) {
+                float d2 = 0;
+                for (auto &row : panel.m) d2 += row[3]*row[3];
+                width = std::clamp(cfg.width_m * std::sqrt(d2) / .50f, .08f, .30f);
+            }
+            matrix = fallback ? panel : relative_pose(hand_in_head, panel);
+        } else last_pose = {};
+    } else last_pose = {};
+    float alpha = 1.f;
     if (animation_ms) {
-        const auto now = Clock::now();
         const auto remaining = std::min(now - started, visible_until - now);
-        const float alpha = std::clamp(std::chrono::duration<float, std::milli>(remaining).count() / animation_ms, 0.f, 1.f);
-        // Keep travel small in VR as there is no screen edge to clip against.
-        const float travel = cfg.width_m * 0.18f * (1 - alpha);
+        alpha = std::clamp(std::chrono::duration<float, std::milli>(remaining).count() / animation_ms, 0.f, 1.f);
+        const float travel = width * 0.18f * (1 - alpha);
         for (int i = 0; i < 3; ++i)
             matrix.m[i][3] += travel * (matrix.m[i][0] * slide_x + matrix.m[i][1] * slide_y);
-        if (valid()) overlay->SetOverlayAlpha(scene, alpha);
     }
-    return valid() && !overlay->SetOverlayTransformTrackedDeviceRelative(scene, device, &matrix) &&
-           valid() && !overlay->SetOverlayWidthInMeters(scene, cfg.width_m);
+    if (last_alpha != alpha && valid() && !overlay->SetOverlayAlpha(scene, alpha)) last_alpha = alpha;
+    if (std::abs(last_width-width) > .0005f) {
+        if (!valid() || overlay->SetOverlayWidthInMeters(scene, width)) return false;
+        last_width = width;
+    }
+    return valid() && !overlay->SetOverlayTransformTrackedDeviceRelative(scene, device, &matrix);
 }
 
 void VROverlayBridge::hide()
@@ -297,6 +383,7 @@ void VROverlayBridge::hide()
     visible = Scene::hidden;
     original.rgba.clear();
     animation_ms = 0;
+    last_pose = {};
 }
 
 bool VROverlayBridge::show(VRToastImage &img, Scene kind, uint32_t duration_ms, const VRToastImageRequest &request)
@@ -306,16 +393,16 @@ bool VROverlayBridge::show(VRToastImage &img, Scene kind, uint32_t duration_ms, 
     slide_x = request.slide_x;
     slide_y = request.slide_y;
     visible_until = started + std::chrono::milliseconds(duration_ms) + 2 * std::chrono::milliseconds(animation_ms);
-    if (!animation_ms && valid()) overlay->SetOverlayAlpha(scene, 1.0f);
+    previous_band = -1;
     if (!apply_anchor() || !valid() ||
-        overlay->SetOverlayRaw(scene, img.rgba.data(), img.WIDTH, img.HEIGHT, 4) ||
+        overlay->SetOverlayRaw(scene, img.rgba.data(), img.WIDTH, img.height, 4) ||
         !valid() || overlay->ShowOverlay(scene)) {
         hide();
         return false;
     }
     visible = kind;
     original.rgba.clear();
-    if (kind == Scene::toast && request.rare) {
+    if (kind != Scene::preview && request.rare) {
         original = img;
         next_shimmer = started + std::chrono::milliseconds(animation_ms) + 450ms;
     }
@@ -326,7 +413,7 @@ void VROverlayBridge::update_shimmer(Clock::time_point now)
 {
     if (original.rgba.empty() || now < next_shimmer || !valid()) return;
     const auto elapsed = now - started - std::chrono::milliseconds(animation_ms) - 450ms;
-    constexpr int width = VRToastImage::WIDTH, height = VRToastImage::HEIGHT;
+    const int width = VRToastImage::WIDTH, height = int(original.height);
     if (elapsed >= 700ms) {
         if (!overlay->SetOverlayRaw(scene, original.rgba.data(), width, height, 4))
             original.rgba.clear();
@@ -335,10 +422,19 @@ void VROverlayBridge::update_shimmer(Clock::time_point now)
     // Same diagonal sweep and tint as the desktop. Limit raw uploads to
     // the brief effect and reuse the scratch buffer across frames.
     next_shimmer = now + 42ms;
-    shimmer = original;
+    if (previous_band < 0) shimmer = original;
     const float t = std::chrono::duration<float, std::milli>(elapsed).count() / 700.f;
     const float band = width * 0.18f;
     const float left = -band + t * (width + 2 * band);
+    // Restore only the strip touched by the previous frame.
+    if (previous_band >= 0) {
+        const int right = std::min(width, previous_band + int(2*band) + 2);
+        for (int y=0; y<height; ++y) {
+            const auto offset = (y*width + previous_band)*4;
+            std::copy_n(original.rgba.data()+offset, (right-previous_band)*4, shimmer.rgba.data()+offset);
+        }
+    }
+    previous_band = std::clamp(int(left - band*.5f),0,width);
     for (int y = 0; y < height; ++y) {
         const int row = cfg.flip_image_y ? height - 1 - y : y;
         const int x0 = int(left - band * 0.5f * row / height);
@@ -351,12 +447,14 @@ void VROverlayBridge::update_shimmer(Clock::time_point now)
     overlay->SetOverlayRaw(scene, shimmer.rgba.data(), width, height, 4);
 }
 
-bool VROverlayBridge::ShowAchievement(const VRToastImageRequest &request, uint32_t default_duration_ms)
+bool VROverlayBridge::ShowAchievement(VRToastImageRequest request, uint32_t default_duration_ms)
 {
     if (!WantsToast() || Busy()) return false;
+    set_style(request);
     VRToastImage image;
     if (!ComposeVRToastImage(request, image, &font, description_font.empty() ? &font : &description_font)) return false;
     const auto duration = cfg.duration_sec > 0 ? static_cast<uint32_t>(cfg.duration_sec * 1000) : default_duration_ms;
+    remember(request);
     bool delivered = false;
     if (cfg.anchor == VRToastAnchor::dashboard_only) {
         if (tab_dirty) refresh_dashboard();
@@ -364,29 +462,102 @@ bool VROverlayBridge::ShowAchievement(const VRToastImageRequest &request, uint32
     } else if (IsActive()) {
         delivered = show(image, Scene::toast, duration, request);
     }
-    if (thumbnail && valid()) overlay->SetOverlayRaw(thumbnail, image.rgba.data(), image.WIDTH, image.HEIGHT, 4);
+    if (thumbnail && valid()) {
+        // The dashboard tab button only needs a small thumbnail.
+        constexpr uint32_t step = 4;
+        const uint32_t w = image.WIDTH/step, h = image.height/step;
+        std::vector<uint8_t> thumb(size_t(w)*h*4);
+        for (uint32_t y=0; y<h; ++y)
+            for (uint32_t x=0; x<w; ++x)
+                std::copy_n(image.rgba.data()+((y*step)*image.WIDTH+x*step)*4,4,thumb.data()+(y*w+x)*4);
+        if (valid()) overlay->SetOverlayRaw(thumbnail, thumb.data(), w, h, 4);
+    }
     if (!companion) companion = std::make_unique<VRCompanion>();
     companion->post(std::move(image), request, cfg);
     return delivered;
 }
 
+void VROverlayBridge::ConfigurePreview(VRToastImageRequest style, uint32_t duration, VRLabels labels)
+{
+    preview_style = std::move(style);
+    preview_duration = duration;
+    view.labels = std::move(labels);
+    view.body = description_font.empty() ? &font : &description_font;
+    tab_dirty = true;
+}
+
+void VROverlayBridge::set_style(VRToastImageRequest &request) const
+{
+    request.flip_y = cfg.flip_image_y;
+    request.title_scale = cfg.title_scale;
+    request.description_scale = cfg.description_scale;
+}
+
+void VROverlayBridge::remember(const VRToastImageRequest &request)
+{
+    const auto match = std::find_if(entries.begin(),entries.end(),[&](const auto &e) {
+        return !request.name.empty() && e.name == request.name;
+    });
+    VRDashboardEntry event{};
+    if (match != entries.end()) event = *match;
+    if (!event.hidden) {
+        event.name = request.name;
+        event.title = request.title;
+        event.description = request.description;
+        event.progress = request.progress;
+        event.max_progress = request.max_progress;
+        event.achieved = request.achieved;
+        event.rare = request.rare;
+    }
+    if (view.history && view.selected != SIZE_MAX) ++view.selected;
+    history.insert(history.begin(),std::move(event));
+    if (history.size() > 20) history.pop_back();
+    if (view.history) {
+        if (view.selected >= history.size()) view.selected = SIZE_MAX;
+        tab_dirty = true;
+    }
+}
+
 void VROverlayBridge::PushAchievementList(std::vector<VRDashboardEntry> list, const std::string &title)
 {
+    if (!view.history && view.selected < entries.size()) {
+        const auto &key = entries[view.selected].name;
+        auto found = std::find_if(list.begin(),list.end(),[&](const auto &e) {return e.name == key;});
+        view.selected = found == list.end() ? SIZE_MAX : size_t(found-list.begin());
+    }
     entries = std::move(list);
     header = title;
-    page = 0;
+    if (!view.history) page = entries.empty() ? 0 : std::min(page,(entries.size()-1)/VR_PAGE_SIZE);
     tab_dirty = true;
+}
+
+// Only resolve icons for the visible page, at most one new lookup per tick.
+// A busy Steam lock defers the lookup rather than stalling rendering.
+void VROverlayBridge::load_visible_icons()
+{
+    if (!load_icon || setup || view.panel_sample || !HasDashboard()) return;
+    auto &list = rows();
+    const bool detail = view.selected < list.size();
+    const size_t first = detail ? view.selected : page*VR_PAGE_SIZE;
+    for (size_t i=first; i<std::min(list.size(), first+(detail ? 1 : VR_PAGE_SIZE)); ++i) {
+        auto &e = list[i];
+        if (e.hidden || e.icon_checked) continue;
+        if (!overlay->IsOverlayVisible(dash)) return;
+        e.icon_checked = load_icon(e);
+        if (e.icon_checked && e.icon_size) tab_dirty = true;
+        break;
+    }
 }
 
 void VROverlayBridge::refresh_dashboard()
 {
     if (!HasDashboard()) return;
-    next_compose = Clock::now() + 150ms;
+    next_compose = Clock::now() + 100ms;
     VRDashboardImage img;
     std::vector<VRDashHitRect> next_hits;
     const bool composed = setup ?
-        ComposeVRDashboardSetupImage(cfg, save_status.empty() ? "Toast Setup" : save_status, img, next_hits, cfg.flip_image_y) :
-        ComposeVRDashboardImage(entries, header, img, cfg.flip_image_y, &next_hits, page, &font);
+        ComposeVRDashboardSetupImage(cfg, save_status, img, next_hits, cfg.flip_image_y, &font, view) :
+        ComposeVRDashboardImage(rows(), header, img, cfg.flip_image_y, &next_hits, page, &font, view);
     if (!composed || !valid() || overlay->SetOverlayRaw(dash, img.rgba.data(), img.WIDTH, img.HEIGHT, 4)) return;
     if (!tab_uploaded && thumbnail && valid())
         overlay->SetOverlayRaw(thumbnail, img.rgba.data(), img.WIDTH, img.HEIGHT, 4);
@@ -404,31 +575,85 @@ std::optional<VROverlayConfig> VROverlayBridge::ConsumeSaveRequest()
 
 void VROverlayBridge::SaveResult(bool success)
 {
-    save_status = success ? "Settings saved" : "Could not save settings";
+    save_status = success ? view.labels.saved : view.labels.failed;
     tab_dirty = true;
 }
 
 void VROverlayBridge::preview(bool test)
 {
-    if (!setup || !scene || visible == Scene::toast || cfg.anchor == VRToastAnchor::dashboard_only) return;
-    next_preview = Clock::now() + 1s;
-    VRToastImageRequest request{};
-    request.title = test ? "Test achievement" : "Preview toast";
-    request.description = test ? "Test achievement" : "Tune until readable at a glance";
-    request.flip_y = cfg.flip_image_y;
+    if (visible == Scene::toast) return;
+    const bool in_panel = !scene || cfg.anchor == VRToastAnchor::dashboard_only;
+    if (in_panel && !test) return;
+    const auto &t = view.labels;
+    auto request = preview_style;
+    set_style(request);
+    const auto sample = setup ? view.sample : VRSample::real;
+    auto &list = setup ? entries : rows();
+    bool retry_icon = false;
+    auto *entry = !setup && view.selected < list.size() ? &list[view.selected] : nullptr;
+    if (!entry) {
+        const auto it = std::find_if(list.begin(),list.end(),[](const auto &e) {return !e.hidden;});
+        if (it != list.end()) entry = &*it;
+    }
+    if (entry && !entry->hidden) {
+        if (load_icon && !entry->icon_checked) {
+            entry->icon_checked = load_icon(*entry);
+            retry_icon = !entry->icon_checked;
+        }
+        request.icon_rgba = entry->icon_rgba;
+        request.icon_size = entry->icon_size;
+    }
+    request.title = t.test;
+    request.description = t.achievements;
+    if (sample == VRSample::real && entry && !entry->hidden) {
+        request.title = entry->title;
+        request.description = entry->description;
+        request.rare = entry->rare;
+        request.for_progress = !entry->achieved && entry->max_progress;
+        request.progress = entry->progress;
+        request.max_progress = entry->max_progress;
+    } else if (sample == VRSample::rare) {
+        request.rare = true;
+        request.description = t.rare;
+    } else if (sample == VRSample::progress) {
+        request.for_progress = true;
+        request.progress = 65;
+        request.max_progress = 100;
+        request.description = t.progress + "  65 / 100";
+    } else if (sample == VRSample::long_text) {
+        request.description = entry && !entry->description.empty() ? entry->description : t.description;
+        const auto sentence = request.description;
+        while (request.description.size() < 180) request.description += "  " + sentence;
+    }
+    if (!test) request.animation_ms = 0;
+    if (in_panel) request.flip_y = false; // The entire dashboard is flipped once.
     VRToastImage image;
-    if (ComposeVRToastImage(request, image, &font, description_font.empty() ? &font : &description_font))
-        show(image, test ? Scene::test : Scene::preview, 3000, request);
+    const auto duration = cfg.duration_sec > 0 ? uint32_t(cfg.duration_sec * 1000) : preview_duration;
+    if (ComposeVRToastImage(request, image, &font, view.body)) {
+        if (in_panel) {
+            view.panel_sample = std::move(image);
+            panel_sample_until = Clock::now() + std::chrono::milliseconds(duration);
+            tab_dirty = true;
+        } else {
+            show(image, test ? Scene::test : Scene::preview, duration, request);
+        }
+    }
+    refresh_preview = retry_icon;
+    next_preview = Clock::now() + 100ms;
 }
 
 void VROverlayBridge::leave_setup()
 {
     drag = VRDashWidget::none;
+    if (view.panel_sample) {
+        view.panel_sample.reset();
+        tab_dirty = true;
+    }
+    if (visible == Scene::preview || visible == Scene::test) hide();
     if (!setup) return;
     setup = false;
     tab_dirty = true;
     save_status.clear();
-    if (visible == Scene::preview || visible == Scene::test) hide();
 }
 
 void VROverlayBridge::slider(VRDashWidget id, float fraction)
@@ -440,6 +665,9 @@ void VROverlayBridge::slider(VRDashWidget id, float fraction)
         case VRDashWidget::slider_oy: cfg.offset_y = f - 0.5f; break;
         case VRDashWidget::slider_oz: cfg.offset_z = f - 0.5f; break;
         case VRDashWidget::slider_tilt: cfg.tilt_deg = 90 * f; break;
+        case VRDashWidget::slider_title: cfg.title_scale = .75f + .75f*f; refresh_preview = true; break;
+        case VRDashWidget::slider_description: cfg.description_scale = .75f + .75f*f; refresh_preview = true; break;
+        case VRDashWidget::slider_smoothing: cfg.smoothing_ms = 150*f; break;
         case VRDashWidget::slider_duration: cfg.duration_sec = 16 * f - 1; break;
         default: return;
     }
@@ -447,15 +675,43 @@ void VROverlayBridge::slider(VRDashWidget id, float fraction)
     tab_dirty = true;
 }
 
-void VROverlayBridge::activate(VRDashWidget id)
+void VROverlayBridge::activate(VRDashWidget id, size_t index)
 {
     tab_dirty = true;
     save_status.clear();
+    if (view.panel_sample) {
+        view.panel_sample.reset();
+        if (id == VRDashWidget::back) return;
+    }
     switch (id) {
-        case VRDashWidget::tab_achievements: leave_setup(); break;
-        case VRDashWidget::tab_setup: setup = true; break;
+        case VRDashWidget::tab_achievements:
+        case VRDashWidget::tab_history:
+            leave_setup();
+            view.history = id == VRDashWidget::tab_history;
+            view.selected = SIZE_MAX;
+            page = 0;
+            break;
+        case VRDashWidget::entry:
+            if (index < rows().size()) {
+                view.selected = index;
+                view.detail_page = 0;
+            }
+            break;
+        case VRDashWidget::previous_detail: if (view.detail_page) --view.detail_page; break;
+        case VRDashWidget::next_detail: ++view.detail_page; break;
+        case VRDashWidget::back:
+            if (visible == Scene::test) hide();
+            view.selected = SIZE_MAX;
+            break;
+        case VRDashWidget::check_angular: cfg.angular_size = !cfg.angular_size; break;
+        case VRDashWidget::sample:
+            view.sample = static_cast<VRSample>((int(view.sample)+1)%5);
+            if (visible == Scene::test) hide();
+            refresh_preview = true;
+            break;
+        case VRDashWidget::tab_setup: setup = true; refresh_preview = true; break;
         case VRDashWidget::previous_page: if (page) --page; break;
-        case VRDashWidget::next_page: if ((page + 1) * VR_PAGE_SIZE < entries.size()) ++page; break;
+        case VRDashWidget::next_page: if ((page + 1) * VR_PAGE_SIZE < rows().size()) ++page; break;
         case VRDashWidget::anchor_cycle:
             cfg.anchor = static_cast<VRToastAnchor>((static_cast<int>(cfg.anchor) + 1) % 5);
             if (cfg.anchor == VRToastAnchor::dashboard_only) hide();
@@ -500,7 +756,7 @@ void VROverlayBridge::pump_input()
                 if (hit.id >= VRDashWidget::slider_size && hit.id <= VRDashWidget::slider_duration)
                     drag = hit.id;
                 else {
-                    activate(hit.id);
+                    activate(hit.id,hit.index);
                     break;
                 }
             }
@@ -510,7 +766,7 @@ void VROverlayBridge::pump_input()
             }
         }
     }
-    if (setup && HasDashboard() && !overlay->IsOverlayVisible(dash)) leave_setup();
+    if ((setup || view.panel_sample || visible == Scene::test) && HasDashboard() && !overlay->IsOverlayVisible(dash)) leave_setup();
 }
 
 void VROverlayBridge::Tick()
@@ -523,11 +779,17 @@ void VROverlayBridge::Tick()
     }
     if (now >= next_probe) probe();
     if (!valid()) return;
+    if (view.panel_sample && now >= panel_sample_until) {
+        view.panel_sample.reset();
+        tab_dirty = true;
+    }
     if (visible != Scene::hidden && visible != Scene::preview && now >= visible_until) hide();
     if (dash) pump_input();
     if (visible != Scene::hidden && !apply_anchor()) hide();
-    if (visible == Scene::toast) update_shimmer(now);
-    if (setup && visible == Scene::hidden && now >= next_preview && cfg.anchor != VRToastAnchor::dashboard_only)
+    if (visible == Scene::toast || visible == Scene::test) update_shimmer(now);
+    load_visible_icons();
+    if (setup && scene && (visible == Scene::hidden || (visible == Scene::preview && refresh_preview)) &&
+        now >= next_preview && cfg.anchor != VRToastAnchor::dashboard_only)
         preview(false);
     if (tab_dirty && now >= next_compose) refresh_dashboard();
 }

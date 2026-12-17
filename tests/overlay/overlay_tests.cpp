@@ -3,6 +3,7 @@
 #include "overlay/controller_toggle.h"
 #include "overlay/frame_average.h"
 #include "overlay/vr_overlay.h"
+#include "overlay/vr_translations.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -20,6 +21,8 @@ static uint32_t generation = 1;
 static bool connected = true;
 
 static bool use_hand = false;
+static bool tracked = true;
+static float hand_depth = -.5f;
 struct TestSystem : IVRSystem_026 {
     uint32_t GetTrackedDeviceIndexForControllerRole(ETrackedControllerRole role) override {
         return role == ControllerRole_LeftHand ? 1 : 2;
@@ -30,7 +33,8 @@ struct TestSystem : IVRSystem_026 {
         head.valid = head.connected = hand.valid = hand.connected = true;
         head.transform = {{{1,0,0,0}, {0,1,0,0}, {0,0,1,0}}};
         // Controller rolled 90 degrees around Z, half a metre in front.
-        hand.transform = {{{0,-1,0,0.06f}, {1,0,0,0}, {0,0,1,-0.5f}}};
+        hand.valid = tracked;
+        hand.transform = {{{0,-1,0,0.06f}, {1,0,0,0}, {0,0,1,hand_depth}}};
     }
 #define PAD(n) void _pad##n() override { assert(false); }
     PAD(00) PAD(01) PAD(02) PAD(03) PAD(04) PAD(05) PAD(06) PAD(07) PAD(08)
@@ -45,6 +49,9 @@ struct TestOverlay : IVROverlay_028 {
     uint32_t last_device = 0;
     HmdMatrix34_t last_matrix{};
     int scene_uploads = 0;
+    int widths = 0;
+    float width = 0;
+    uint32_t toast_height = 0;
     bool visible = true, fail_upload = false;
 
     void click(float x, float y, bool flipped = false) {
@@ -61,7 +68,7 @@ struct TestOverlay : IVROverlay_028 {
     Error DestroyOverlay(Handle) override { ++destroyed; return ok; }
     Error SetOverlayAlpha(Handle, float a) override { opacity = a; assert(a >= 0 && a <= 1); return ok; }
     Error SetOverlaySortOrder(Handle, uint32_t) override { return ok; }
-    Error SetOverlayWidthInMeters(Handle, float) override { return ok; }
+    Error SetOverlayWidthInMeters(Handle, float w) override { ++widths; width = w; return ok; }
     Error SetOverlayTransformTrackedDeviceRelative(Handle, uint32_t device, const HmdMatrix34_t *m) override {
         last_device = device;
         last_matrix = *m;
@@ -82,7 +89,7 @@ struct TestOverlay : IVROverlay_028 {
     Error SetOverlayMouseScale(Handle, const HmdVector2_t *) override { return ok; }
     Error SetOverlayRaw(Handle handle, void *pixels, uint32_t w, uint32_t h, uint32_t bpp) override {
         assert(pixels && w && h && bpp == 4);
-        if (handle == 1) ++scene_uploads;
+        if (handle == 1) { ++scene_uploads; toast_height = h; }
         ++uploads;
         return fail_upload ? static_cast<Error>(1) : ok;
     }
@@ -157,6 +164,71 @@ static void test_dashboard()
     hits.clear();
     assert(ComposeVRDashboardImage(list, "", b, false, &hits, 1));
     assert(hits.back().id == VRDashWidget::previous_page && a.rgba != b.rgba);
+    VRDashView view;
+    for (int i = 0; i < VR_LANGUAGE_COUNT; ++i)
+        vr_labels(i).visit([](const std::string &text) { assert(!text.empty()); });
+    view.labels = vr_labels(22);
+    assert(view.labels.left == u8"Mu\u00f1eca izquierda");
+    view.selected = 0;
+    list[0].description = std::string(1500, 'W') + "END";
+    list[0].max_progress = 20;
+    list[0].progress = 12;
+    list[0].icon_size = 1;
+    list[0].icon_rgba.assign(4, char(255));
+    auto contains = [&](VRDashWidget id) {
+        return std::any_of(hits.begin(), hits.end(), [=](auto &hit){ return hit.id == id; });
+    };
+    assert(ComposeVRDashboardImage(list, "", a, false, &hits, 0, nullptr, view));
+    assert(contains(VRDashWidget::back) && contains(VRDashWidget::next_detail));
+    assert(contains(VRDashWidget::test_toast) && !contains(VRDashWidget::previous_detail));
+    view.detail_page = 100;
+    assert(ComposeVRDashboardImage(list, "", b, false, &hits, 0, nullptr, view));
+    assert(a.rgba != b.rgba && !contains(VRDashWidget::next_detail) && contains(VRDashWidget::previous_detail));
+    list[0].hidden = true;
+    assert(ComposeVRDashboardImage(list, "", b, true, &hits, 0, nullptr, view));
+    assert(!contains(VRDashWidget::test_toast));
+    VROverlayConfig config;
+    assert(ComposeVRDashboardSetupImage(config, "", b, hits, false));
+    assert(contains(VRDashWidget::slider_title) && contains(VRDashWidget::slider_description));
+    assert(!contains(VRDashWidget::slider_tilt) && contains(VRDashWidget::check_angular));
+    for (const auto &hit : hits)
+        assert(hit.x0 < hit.x1 && hit.y0 < hit.y1 && hit.x1 <= b.WIDTH && hit.y1 <= b.HEIGHT);
+}
+
+static void test_text()
+{
+    VRToastImageRequest r;
+    VRToastImage a, b;
+    assert(!ComposeVRToastImage(r, a));
+    r.title = "AA";
+    r.description = "Body";
+    VRFont font;
+    VRGlyph glyph{};
+    glyph.width = glyph.height = glyph.advance = VR_FONT_EM;
+    glyph.alpha.assign(VR_FONT_EM*VR_FONT_EM, 128);
+    font['A'] = glyph;
+    r.background[0] = r.background[1] = r.background[2] = 0;
+    assert(ComposeVRToastImage(r, a, &font));
+    assert(a.height == a.HEIGHT && a.rgba.size() == size_t(a.WIDTH)*a.height*4);
+    // Fractional glyph coverage survives rendering over an opaque black background.
+    assert(a.rgba[(150*a.WIDTH + 64)*4] == 128);
+    r.title_scale = 1.5f;
+    assert(ComposeVRToastImage(r, b, &font) && a.rgba != b.rgba);
+    r.description_scale = 1.5f;
+    r.description = std::string(1000, 'x');
+    r.max_progress = 10;
+    r.progress = 6;
+    r.for_progress = true;
+    assert(ComposeVRToastImage(r, a, &font));
+    assert(a.height > a.HEIGHT && a.height <= a.MAX_HEIGHT);
+    r.flip_y = true;
+    assert(ComposeVRToastImage(r, b, &font) && a.height == b.height);
+    const size_t stride = a.WIDTH*4;
+    for (size_t y=0; y<a.height; ++y)
+        assert(!std::memcmp(&a.rgba[y*stride], &b.rgba[(a.height-1-y)*stride], stride));
+    std::vector<uint8_t> png;
+    assert(EncodeVRToastPNG(b, png));
+    assert((uint32_t(png[22])*256 + png[23]) == b.height);
 }
 
 static void test_native()
@@ -203,6 +275,13 @@ static void test_native()
         vr.Tick();
         auto saved = vr.ConsumeSaveRequest();
         assert(saved && saved->flip_image_y && !vr.ConsumeSaveRequest());
+        // The panel-only anchor must keep even explicit tests inside the dashboard.
+        fake.click(170, 820, true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        vr.Tick();
+        assert(fake.shows == 2 && fake.uploads > uploads);
+        fake.click(140, 950, true);
+        vr.Tick();
         ++generation;
         assert(!vr.IsActive());
         vr.Tick();
@@ -242,6 +321,96 @@ static void test_wrist_effects()
     assert(fake.scene_uploads == before + 2);
 }
 
+static void test_tracking()
+{
+    VROverlayConfig cfg;
+    cfg.angular_size = true;
+    cfg.smoothing_ms = 150;
+    VROverlayBridge bridge(cfg);
+    bridge.Tick();
+    VRToastImageRequest r;
+    r.title = "Tracking";
+    assert(bridge.ShowAchievement(r, 5000));
+    assert(std::abs(fake.width-.22f) < .001f);
+    const int initial = fake.widths;
+    bridge.Tick();
+    assert(fake.widths == initial);
+    hand_depth = -.75f;
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    bridge.Tick();
+    assert(fake.width > .22f && fake.width < .30f);
+    tracked = false;
+    bridge.Tick();
+    assert(fake.last_device == 0 && fake.depth > -.6f && bridge.Busy());
+    tracked = true;
+    cfg.smoothing_ms = 0;
+    bridge.Tick();
+    assert(fake.last_device == 1 && fake.width == .30f);
+    hand_depth = -.5f;
+    cfg.fallback_to_head = false;
+    tracked = false;
+    bridge.Tick();
+    assert(!bridge.Busy());
+    tracked = true;
+}
+
+static void test_history_and_preview()
+{
+    VROverlayConfig cfg;
+    VROverlayBridge bridge(cfg);
+    VRToastImageRequest style;
+    style.animation_ms = 250;
+    bridge.ConfigurePreview(style, 2000, vr_labels(22));
+    VRDashboardEntry entry;
+    entry.name = "real";
+    entry.title = "Real";
+    entry.description = "Description";
+    entry.achieved = true;
+    bridge.PushAchievementList({entry}, "1/1");
+    int icons = 0;
+    bridge.load_icon = [&](VRDashboardEntry &e) {
+        ++icons;
+        e.icon_size = 1;
+        e.icon_rgba.assign(4, char(255));
+        return true;
+    };
+    bridge.Tick();
+    assert(icons == 1);
+    VRToastImageRequest r;
+    r.name = entry.name;
+    r.title = entry.title;
+    r.achieved = true;
+    assert(bridge.ShowAchievement(r, 0));
+    auto click = [&](int x, int y) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(115));
+        fake.click(float(x), float(y));
+        bridge.Tick();
+    };
+    click(780,60); // History
+    click(200,218); // Detail
+    int shows = fake.shows;
+    click(760,950); // Test the actual entry, without consuming a queue slot.
+    assert(fake.shows == shows+1 && fake.opacity < 1 && !bridge.Busy());
+    click(420,60); // Setup
+    click(730,135); // Rare
+    click(170,818);
+    assert(fake.opacity < 1 && !bridge.Busy());
+    click(730,135); // Progress
+    click(730,135); // Long
+    assert(fake.toast_height > VRToastImage::HEIGHT);
+    click(730,135); // Real
+    assert(fake.toast_height == VRToastImage::HEIGHT);
+    click(600,631);
+    click(807,391);
+    click(339,437);
+    click(400,818);
+    const auto saved = bridge.ConsumeSaveRequest();
+    assert(saved && saved->angular_size && saved->title_scale > 1.45f && saved->description_scale < .8f);
+    assert(bridge.ShowAchievement(r, 1000) && bridge.Busy());
+    click(170,818);
+    assert(bridge.Busy());
+}
+
 int main()
 {
     // Keep companion output separate from a real game.
@@ -254,9 +423,12 @@ int main()
     setenv("TMPDIR", dir.c_str(), 1);
 #endif
     test_inputs_and_timing();
+    test_text();
     test_dashboard();
     test_native();
     test_wrist_effects();
+    test_tracking();
+    test_history_and_preview();
     assert(std::filesystem::file_size(dir / "gbe_vr_achievement_toast.png") > 0);
     std::puts("Overlay tests passed");
 }

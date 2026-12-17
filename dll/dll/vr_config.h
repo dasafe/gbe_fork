@@ -33,6 +33,10 @@ struct VROverlayConfig {
     bool enable_vr_overlay = true;
     VRToastAnchor anchor = VRToastAnchor::left_wrist;
     float width_m = 0.22f;
+    float title_scale = 1.0f;
+    float description_scale = 1.0f;
+    float smoothing_ms = 45.0f;
+    bool angular_size = false;
     float offset_x = 0.0f;
     float offset_y = 0.06f;
     float offset_z = 0.0f;

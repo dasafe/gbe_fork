@@ -41,6 +41,7 @@
 
 // translation
 #include "overlay/steam_overlay_translations.h"
+#include "overlay/vr_translations.h"
 // fonts
 #include "fonts/unifont.hpp"
 // builtin audio
@@ -1754,20 +1755,9 @@ void Steam_Overlay::post_achievement_notification(Overlay_Achievement &ach, bool
     achievement_queue.push_back({ach, for_progress});
 }
 
-VRToastImageRequest Steam_Overlay::prepare_vr_achievement(ScheduledAchievement &item)
+static VRToastImageRequest vr_toast_style(const Overlay_Appearance &style)
 {
-    auto &ach = item.ach;
     VRToastImageRequest request{};
-    request.name = ach.name;
-    request.title = ach.title;
-    request.description = ach.description;
-    request.progress = ach.progress;
-    request.max_progress = ach.max_progress;
-    request.achieved = ach.achieved;
-    request.for_progress = item.for_progress;
-    request.rare = !item.for_progress && ach.unlock_percentage >= 0.0f && ach.unlock_percentage <= 10.0f;
-    request.flip_y = settings->vr_overlay_config.flip_image_y;
-    const auto &style = settings->overlay_appearance;
     request.background[0] = style.notification_r;
     request.background[1] = style.notification_g;
     request.background[2] = style.notification_b;
@@ -1782,6 +1772,21 @@ VRToastImageRequest Steam_Overlay::prepare_vr_achievement(ScheduledAchievement &
         case Position::bot_center: request.slide_x = 0; request.slide_y = -1; break;
         default: break;
     }
+    return request;
+}
+
+VRToastImageRequest Steam_Overlay::prepare_vr_achievement(ScheduledAchievement &item)
+{
+    auto &ach = item.ach;
+    auto request = vr_toast_style(settings->overlay_appearance);
+    request.name = ach.name;
+    request.title = ach.title;
+    request.description = ach.description;
+    request.progress = ach.progress;
+    request.max_progress = ach.max_progress;
+    request.achieved = ach.achieved;
+    request.for_progress = item.for_progress;
+    request.rare = !item.for_progress && ach.unlock_percentage >= 0.0f && ach.unlock_percentage <= 10.0f;
     // Load the CPU image independently of desktop GPU pagination.
     if (!ach.name.empty() && settings->paginated_achievements_icons >= 0) {
         int &handle = ach.achieved ? ach.icon_handle : ach.icon_gray_handle;
@@ -1813,7 +1818,7 @@ void Steam_Overlay::process_achievement_queue()
             if (!lock) break;
             auto request = prepare_vr_achievement(item);
             lock.unlock();
-            delivered = vr_bridge->ShowAchievement(request, settings->overlay_appearance.notification_duration_achievement);
+            delivered = vr_bridge->ShowAchievement(std::move(request), settings->overlay_appearance.notification_duration_achievement);
         }
         if (!delivered || !settings->vr_overlay_config.suppress_desktop_achievements) {
             try_load_ach_icon(item.ach, !item.for_progress, settings->paginated_achievements_icons == 0);
@@ -1837,10 +1842,10 @@ static void bake_vr_font(VRFont &output, ImFontConfig config, const std::string 
     // Choose the alpha format before the first font initializes the atlas.
     atlas.TexDesiredFormat = ImTextureFormat_Alpha8;
 #endif
-    auto *font = add_achievement_font(atlas, config, 16.0f, path, {});
+    auto *font = add_achievement_font(atlas, config, VR_FONT_EM, path, {});
     if (!font) return;
 #if IMGUI_VERSION_NUM >= 19200
-    auto *baked = font->GetFontBaked(16.0f);
+    auto *baked = font->GetFontBaked(VR_FONT_EM);
     if (!baked) return;
     // ImGui 1.92 rasterizes on demand. Load every requested glyph before
     // taking pixel pointers or UVs, since the texture can grow during lookup.
@@ -1871,6 +1876,7 @@ static void bake_vr_font(VRFont &output, ImFontConfig config, const std::string 
         glyph.left = int(g.X0);
         if (x < 0 || y < 0 || x + glyph.width > width || y + glyph.height > height ||
             glyph.width < 0 || glyph.height < 0 || glyph.advance <= 0) continue;
+        glyph.alpha.reserve(size_t(glyph.height) * glyph.width);
         for (int row = 0; row < glyph.height; ++row) {
             auto *start = pixels + (y + row) * width + x;
             glyph.alpha.insert(glyph.alpha.end(), start, start + glyph.width);
@@ -1884,8 +1890,51 @@ void Steam_Overlay::load_vr_font()
     const auto &style = settings->overlay_appearance;
     const auto &title = style.font_override_ach_title.empty() ? style.font_override : style.font_override_ach_title;
     const auto &desc = style.font_override_ach_desc.empty() ? style.font_override : style.font_override_ach_desc;
-    bake_vr_font(vr_bridge->font, font_cfg, title);
-    if (desc != title) bake_vr_font(vr_bridge->description_font, font_cfg, desc);
+    static_assert(VR_LANGUAGE_COUNT == TRANSLATION_NUMBER_OF_LANGUAGES);
+    auto labels = vr_labels(current_language);
+    // Keep the larger masks limited to this game's text and the selected locale.
+    ImFontGlyphRangesBuilder builder;
+    builder.AddRanges(fonts_atlas.GetGlyphRangesDefault());
+    labels.visit([&](const std::string &text) { builder.AddText(text.c_str()); });
+    for (const auto &ach : achievements) {
+        builder.AddText(ach.title.c_str());
+        builder.AddText(ach.description.c_str());
+    }
+    ImVector<ImWchar> vr_ranges;
+    builder.BuildRanges(&vr_ranges);
+    auto config = font_cfg;
+    config.GlyphRanges = vr_ranges.Data;
+    bake_vr_font(vr_bridge->font, config, title);
+    if (desc != title) bake_vr_font(vr_bridge->description_font, config, desc);
+    vr_bridge->ConfigurePreview(vr_toast_style(style), style.notification_duration_achievement, std::move(labels));
+    vr_bridge->load_icon = [this](VRDashboardEntry &entry) {
+        if (entry.name.empty() || settings->paginated_achievements_icons < 0) return true;
+        std::unique_lock lock(global_mutex, std::try_to_lock);
+        if (!lock) return false;
+        const int handle = get_steam_client()->steam_user_stats->get_achievement_icon_handle(
+            entry.name, entry.achieved, true);
+        const auto *img = settings->get_image(handle);
+        if (img && img->width > 0 && img->width == img->height && img->width <= 16384 &&
+            img->data.size() == size_t(img->width)*img->height*4) {
+            entry.icon_size = img->width;
+            entry.icon_rgba = img->data;
+        }
+        return true;
+    };
+}
+
+static std::string achievement_date(std::time_t time, const std::string &format)
+{
+    std::tm local{};
+#ifdef _WIN32
+    if (localtime_s(&local, &time)) return {};
+#else
+    if (!localtime_r(&time, &local)) return {};
+#endif
+    char date[128]{};
+    if (!std::strftime(date, sizeof(date), format.c_str(), &local))
+        std::strftime(date, sizeof(date), "%Y/%m/%d - %H:%M:%S", &local);
+    return date;
 }
 
 // Feed the VR dashboard tab: same ordering as the flat achievements window
@@ -1921,9 +1970,17 @@ void Steam_Overlay::push_vr_dashboard_list()
         auto &x = achievements[i];
         VRDashboardEntry e{};
         bool hidden = x.hidden && !x.achieved;
-        e.title = hidden ? translationHiddenAchievement[current_language] : x.title;
+        e.title = hidden ? vr_labels(current_language).hidden : x.title;
         e.description = hidden ? "" : x.description;
         e.achieved = x.achieved;
+        e.name = x.name;
+        e.hidden = hidden;
+        if (!hidden) {
+            e.progress = x.progress;
+            e.max_progress = x.max_progress;
+        }
+        if (x.achieved && x.unlock_time)
+            e.date = achievement_date(x.unlock_time, settings->overlay_appearance.ach_unlock_datetime_format);
         if (x.unlock_percentage >= 0.0f) {
             float pct = x.unlock_percentage < 0.1f ? 0.1f : x.unlock_percentage;
             char buf[32];
@@ -1936,9 +1993,8 @@ void Steam_Overlay::push_vr_dashboard_list()
     for (size_t i : unlocked_idx) append(i);
     for (size_t i : locked_idx) append(i);
 
-    char header[96];
-    snprintf(header, sizeof(header), "GSE Achievements (%zu/%zu)",
-             unlocked_count, achievements.size());
+    const auto header = vr_labels(current_language).achievements + "  " +
+        std::to_string(unlocked_count) + " / " + std::to_string(achievements.size());
     vr_bridge->PushAchievementList(std::move(entries), header);
 }
 
@@ -1979,7 +2035,7 @@ void Steam_Overlay::overlay_render_proc()
 
     if (vr_bridge) {
         vr_bridge->Tick();
-        if (vr_bridge->WantsToast() && !vr_font_loaded) {
+        if ((vr_bridge->WantsToast() || vr_bridge->HasDashboard()) && !vr_font_loaded) {
             load_vr_font();
             vr_font_loaded = true;
         }
@@ -2628,20 +2684,8 @@ void Steam_Overlay::render_main_window()
                     }
 
                     if (achieved) {
-                        char buffer[80]{};
-                        time_t unlock_time = (time_t)x.unlock_time;
-                        struct tm unlock_tm{};
-#ifdef _MSC_VER
-                        localtime_s(&unlock_tm, &unlock_time);
-#else
-                        localtime_r(&unlock_time, &unlock_tm);
-#endif
-                        size_t written = std::strftime(buffer, sizeof(buffer), settings->overlay_appearance.ach_unlock_datetime_format.c_str(), &unlock_tm);
-                        if (!written) {
-                            std::strftime(buffer, sizeof(buffer), "%Y/%m/%d - %H:%M:%S", &unlock_tm);
-                        }
-
-                        ImGui::TextColored(ImVec4(0, 255, 0, 255), translationAchievedOn[current_language], buffer);
+                        const auto date = achievement_date(x.unlock_time, settings->overlay_appearance.ach_unlock_datetime_format);
+                        ImGui::TextColored(ImVec4(0, 255, 0, 255), translationAchievedOn[current_language], date.c_str());
                     } else {
                         ImGui::TextColored(ImVec4(255, 0, 0, 255), "%s", translationNotAchieved[current_language]);
                     }

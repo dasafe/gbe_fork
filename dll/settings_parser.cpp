@@ -1754,6 +1754,10 @@ static void parse_overlay_vr_config(Settings *client, Settings *server)
         return value >= low && value <= high ? static_cast<float>(value) : fallback;
     };
     cfg.width_m = number("vr_width_m", cfg.width_m, 0.08, 0.30);
+    cfg.title_scale = number("vr_title_scale", cfg.title_scale, 0.75, 1.50);
+    cfg.description_scale = number("vr_description_scale", cfg.description_scale, 0.75, 1.50);
+    cfg.smoothing_ms = number("vr_smoothing_ms", cfg.smoothing_ms, 0, 150);
+    cfg.angular_size = ini.GetBoolValue(section, "vr_angular_size", cfg.angular_size);
     cfg.offset_x = number("vr_offset_x", cfg.offset_x, -0.5, 0.5);
     cfg.offset_y = number("vr_offset_y", cfg.offset_y, -0.5, 0.5);
     cfg.offset_z = number("vr_offset_z", cfg.offset_z, -0.5, 0.5);
@@ -2309,6 +2313,10 @@ bool save_vr_overlay_settings(Local_Storage *storage, const VROverlayConfig &cfg
     constexpr auto section = "overlay::vr";
     file.SetValue(section, "vr_anchor", vr_anchor_name(cfg.anchor));
     file.SetDoubleValue(section, "vr_width_m", cfg.width_m);
+    file.SetDoubleValue(section, "vr_title_scale", cfg.title_scale);
+    file.SetDoubleValue(section, "vr_description_scale", cfg.description_scale);
+    file.SetDoubleValue(section, "vr_smoothing_ms", cfg.smoothing_ms);
+    file.SetBoolValue(section, "vr_angular_size", cfg.angular_size);
     file.SetDoubleValue(section, "vr_offset_x", cfg.offset_x);
     file.SetDoubleValue(section, "vr_offset_y", cfg.offset_y);
     file.SetDoubleValue(section, "vr_offset_z", cfg.offset_z);
