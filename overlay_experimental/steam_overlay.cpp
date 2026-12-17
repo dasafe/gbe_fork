@@ -579,6 +579,7 @@ void Steam_Overlay::load_achievements_data()
     }
 
     PRINT_DEBUG("count=%u, loaded=%zu", achievements_num, achievements.size());
+    achievement_order.dirty = true;
     vr_dashboard_list_dirty = true;
 
 }
@@ -599,6 +600,9 @@ void Steam_Overlay::overlay_state_hook(bool ready)
     is_ready = ready;
 
     if (ready) {
+        // Device reset can invalidate GPU resources after the initial pass.
+        last_loaded_ach_icon = 0;
+        next_icon_attempt = {};
         // Antichamber may crash here because ImGui Context is null!, no idea why
         bool not_yet = false;
         if (ImGui::GetCurrentContext() && late_init_imgui.compare_exchange_weak(not_yet, true)) {
@@ -851,7 +855,8 @@ bool Steam_Overlay::submit_notification(
     }
 
     Notification notif{};
-    notif.start_time = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
+    notif.started = std::chrono::steady_clock::now();
+    notif.timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
     notif.id = id;
     notif.type = (uint8)type;
     notif.message = msg;
@@ -1114,96 +1119,81 @@ std::chrono::milliseconds Steam_Overlay::get_notification_duration(notification_
 }
 
 // set the position of the next notification
-void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size, std::chrono::milliseconds elapsed, std::chrono::milliseconds duration, const Notification &noti, struct NotificationsCoords &coords)
+void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size, std::chrono::milliseconds elapsed, std::chrono::milliseconds duration, Notification &noti, struct NotificationsCoords &coords)
 {
     const float scrn_width = scrn_size.first;
     const float scrn_height = scrn_size.second;
 
-    auto &global_style = ImGui::GetStyle();
-    const float padding_all_sides = 2 * (global_style.WindowPadding.y + global_style.WindowPadding.x);
-
     const float noti_width = scrn_width * Notification::width_percent;
-    const float msg_height = ImGui::CalcTextSize(
-        noti.message.c_str(),
-        noti.message.c_str() + noti.message.size(),
-        false,
-        noti_width - padding_all_sides - global_style.ItemSpacing.x
-    ).y;
-    float noti_height = msg_height;
+    const auto type = static_cast<notification_type>(noti.type);
+    const auto &style = settings->overlay_appearance;
+    auto pos = Overlay_Appearance::default_pos;
+    switch (type) {
+        case notification_type::achievement_progress:
+        case notification_type::achievement: pos = style.ach_earned_pos; break;
+        case notification_type::invite: pos = style.invite_pos; break;
+        case notification_type::message: pos = style.chat_msg_pos; break;
+        case notification_type::game_update: pos = style.game_update_pos; break;
+        default: break;
+    }
 
-    // get the required position
-    Overlay_Appearance::NotificationPosition pos = Overlay_Appearance::default_pos;
-    switch ((notification_type)noti.type) {
-    case notification_type::achievement_progress:
-    case notification_type::achievement: {
-        pos = settings->overlay_appearance.ach_earned_pos;
-
-        const auto &ach = noti.ach.value();
-        const float ach_text_width = noti_width - padding_all_sides - global_style.ItemSpacing.x - settings->overlay_appearance.icon_size;
-        ImGui::PushFont(font_ach_title);
-        float new_msg_height = ImGui::CalcTextSize(
-            ach.title.c_str(),
-            ach.title.c_str() + ach.title.size(),
-            false,
-            ach_text_width
-        ).y;
-        ImGui::PopFont();
-        if (ach.description.size()) {
-            ImGui::PushFont(font_ach_desc);
-            new_msg_height += global_style.ItemSpacing.y + ImGui::CalcTextSize(
-                ach.description.c_str(),
-                ach.description.c_str() + ach.description.size(),
+    // Notification content is immutable. Reflow on resize or font scale changes.
+    if (noti.measured_height <= 0 || noti.measured_width != noti_width ||
+        noti.measured_font_size != ImGui::GetFontSize()) {
+        const auto &global_style = ImGui::GetStyle();
+        const float padding_all_sides = 2 * (global_style.WindowPadding.y + global_style.WindowPadding.x);
+        const float text_width = noti_width - padding_all_sides - global_style.ItemSpacing.x;
+        float noti_height = 0.0f;
+        if (type == notification_type::achievement || type == notification_type::achievement_progress) {
+            const auto &ach = noti.ach.value();
+            const float ach_text_width = text_width - style.icon_size;
+            ImGui::PushFont(font_ach_title);
+            float new_msg_height = ImGui::CalcTextSize(
+                ach.title.c_str(),
+                ach.title.c_str() + ach.title.size(),
                 false,
                 ach_text_width
             ).y;
             ImGui::PopFont();
-        }
-        const float new_noti_height = new_msg_height;
-
-        float biggest_noti_height = settings->overlay_appearance.icon_size;
-        if (biggest_noti_height < new_noti_height) biggest_noti_height = new_noti_height;
-
-        // Account for table cell padding: the row needs (icon/text height) + 2*CP,
-        // but the window border clips the bottom CP.  3*CP covers both cell
-        // padding directions AND the border inset so the spacing is symmetric.
-        noti_height = biggest_noti_height + 3.0f * global_style.CellPadding.y;
-
-        if ((notification_type)noti.type == notification_type::achievement_progress) {
-            if (!noti.ach.value().achieved && noti.ach.value().max_progress > 0) {
-                noti_height += settings->overlay_appearance.font_size + global_style.WindowPadding.y;
+            if (ach.description.size()) {
+                ImGui::PushFont(font_ach_desc);
+                new_msg_height += global_style.ItemSpacing.y + ImGui::CalcTextSize(
+                    ach.description.c_str(),
+                    ach.description.c_str() + ach.description.size(),
+                    false,
+                    ach_text_width
+                ).y;
+                ImGui::PopFont();
             }
-        }
-    }
-    break;
+            const float biggest_noti_height = (std::max)(style.icon_size, new_msg_height);
 
-    // case notification_type::invite: pos = settings->overlay_appearance.invite_pos; break;
-    case notification_type::invite: {
-        pos = settings->overlay_appearance.invite_pos;
-        const float msg_height = ImGui::CalcTextSize(
-            noti.message.c_str(),
-            noti.message.c_str() + noti.message.size(),
-            false,
-            noti_width - padding_all_sides - global_style.ItemSpacing.x
-        ).y;
-        noti_height = msg_height + settings->overlay_appearance.font_size + global_style.WindowPadding.y;
+            // Account for table cell padding: the row needs (icon/text height) + 2*CP,
+            // but the window border clips the bottom CP.  3*CP covers both cell
+            // padding directions AND the border inset so the spacing is symmetric.
+            noti_height = biggest_noti_height + 3.0f * global_style.CellPadding.y;
+
+            if (type == notification_type::achievement_progress && !ach.achieved && ach.max_progress > 0)
+                noti_height += style.font_size + global_style.WindowPadding.y;
+        } else if (type == notification_type::game_update) {
+            // The popup renders: title, spacing, version, date, spacing, button row
+            // (no message text, no separator, no "Installed build" lines)
+            // Use GetFrameHeight() for the button row (taller than font_size due to FramePadding)
+            float text_lines = 1.0f;  // title only
+            if (settings->pending_update_version.size()) text_lines += 1.0f;
+            if (settings->pending_update_date.size()) text_lines += 1.0f;
+            noti_height = (text_lines * style.font_size)
+                + ImGui::GetFrameHeight()
+                + (5.0f * global_style.ItemSpacing.y);
+        } else {
+            noti_height = ImGui::CalcTextSize(noti.message.c_str(), nullptr, false, text_width).y;
+            if (type == notification_type::invite)
+                noti_height += style.font_size + global_style.WindowPadding.y;
+        }
+        noti.measured_height = noti_height + 2 * global_style.WindowPadding.y;
+        noti.measured_width = noti_width;
+        noti.measured_font_size = ImGui::GetFontSize();
     }
-    break;
-    case notification_type::message: pos = settings->overlay_appearance.chat_msg_pos; break;
-    case notification_type::game_update: {
-        pos = settings->overlay_appearance.game_update_pos;
-        // The popup renders: title, spacing, version, date, spacing, button row
-        // (no message text, no separator, no "Installed build" lines)
-        // Use GetFrameHeight() for the button row (taller than font_size due to FramePadding)
-        float text_lines = 1.0f;  // title only
-        if (settings->pending_update_version.size()) text_lines += 1.0f;
-        if (settings->pending_update_date.size()) text_lines += 1.0f;
-        noti_height = (text_lines * settings->overlay_appearance.font_size)
-            + ImGui::GetFrameHeight()
-            + (5.0f * global_style.ItemSpacing.y);
-    }
-    break;
-    default: PRINT_DEBUG("ERROR: unhandled notification type %i", (int)noti.type); break;
-    }
+    const float noti_height = noti.measured_height;
     // Keep per-category positions until the game explicitly selects a corner.
     using Position = Overlay_Appearance::NotificationPosition;
     switch (notif_position) {
@@ -1213,8 +1203,6 @@ void Steam_Overlay::set_next_notification_pos(std::pair<float, float> scrn_size,
         case k_EPositionBottomRight: pos = Position::bot_right; break;
         default: break;
     }
-    // add some y padding for niceness
-    noti_height += 2 * global_style.WindowPadding.y;
 
     // 0 on the y-axis is top, 0 on the x-axis is left
     float x = 0.0f;
@@ -1348,7 +1336,7 @@ static void draw_achievement_title(const char *text, bool bold, bool wrap)
 
 void Steam_Overlay::build_notifications(float width, float height)
 {
-    auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
+    const auto now = std::chrono::steady_clock::now();
     std::queue<Friend> friend_actions_temp{};
 
     ImGui::PushFont(font_notif);
@@ -1368,7 +1356,7 @@ void Steam_Overlay::build_notifications(float width, float height)
 
         // *2 for sliding in & out animation
         auto total_allowed_duration = noti_duration + std::chrono::milliseconds(settings->overlay_appearance.notification_animation * 2);
-        auto elapsed_notif = now - it->start_time;
+        const auto elapsed_notif = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->started);
         if (elapsed_notif > total_allowed_duration) {
             it->expired = true;
             continue;
@@ -1472,9 +1460,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                     if (ImGui::Button(translationJoin[current_language])) {
                         it->frd->second.window_state |= window_state_join;
                         friend_actions_temp.push(it->frd->first);
-                        // when we click "accept game invite" from someone else, we want to remove this notification immediately since it's no longer relevant
-                        // this assignment will make the notification elapsed time insanely large
-                        it->start_time = {};
+                        it->expired = true;
                     }
                 }
                 break;
@@ -1719,7 +1705,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                     entry.timestamp = std::chrono::milliseconds(
                         static_cast<long long>(item.ach->unlock_time) * 1000);
                 } else {
-                    entry.timestamp = item.start_time;
+                    entry.timestamp = item.timestamp;
                 }
                 entry.type = item.type;
                 entry.message = item.message;
@@ -1978,26 +1964,7 @@ void Steam_Overlay::push_vr_dashboard_list()
     if (!vr_bridge) return;
     std::vector<VRDashboardEntry> entries;
     entries.reserve(achievements.size());
-    size_t unlocked_count = 0;
-
-    std::vector<size_t> unlocked_idx, locked_idx;
-    unlocked_idx.reserve(achievements.size());
-    locked_idx.reserve(achievements.size());
-    for (size_t i = 0; i < achievements.size(); ++i) {
-        if (achievements[i].achieved) { unlocked_idx.push_back(i); ++unlocked_count; }
-        else locked_idx.push_back(i);
-    }
-    std::sort(unlocked_idx.begin(), unlocked_idx.end(),
-        [this](size_t a, size_t b) { return achievements[a].unlock_time > achievements[b].unlock_time; });
-    std::sort(locked_idx.begin(), locked_idx.end(),
-        [this](size_t a, size_t b) {
-            float pct_a = achievements[a].unlock_percentage;
-            float pct_b = achievements[b].unlock_percentage;
-            if (pct_a < 0.0f && pct_b < 0.0f) return false;
-            if (pct_a < 0.0f) return false;
-            if (pct_b < 0.0f) return true;
-            return pct_a > pct_b;
-        });
+    achievement_order.refresh(achievements);
 
     auto append = [this, &entries](size_t i) {
         auto &x = achievements[i];
@@ -2023,11 +1990,11 @@ void Steam_Overlay::push_vr_dashboard_list()
         }
         entries.push_back(std::move(e));
     };
-    for (size_t i : unlocked_idx) append(i);
-    for (size_t i : locked_idx) append(i);
+    for (size_t i : achievement_order.unlocked) append(i);
+    for (size_t i : achievement_order.locked) append(i);
 
     const auto header = vr_labels(current_language).achievements + "  " +
-        std::to_string(unlocked_count) + " / " + std::to_string(achievements.size());
+        std::to_string(achievement_order.unlocked.size()) + " / " + std::to_string(achievements.size());
     vr_bridge->PushAchievementList(std::move(entries), header);
 }
 
@@ -2041,12 +2008,12 @@ bool Steam_Overlay::try_load_ach_icon(Overlay_Achievement &ach, bool achieved, b
     if (!icon_rsrc) return false;
     if (icon_rsrc->GetResourceId() != 0) return true;
 
-    // icons needs to be loaded, but we're not allowed
-    if (!upload_new_icon_to_gpu) return false;
-
+    // A cached CPU handle can be reattached immediately after a device reset.
+    int &icon_handle = achieved ? ach.icon_handle : ach.icon_gray_handle;
+    if (!upload_new_icon_to_gpu && icon_handle == Settings::UNLOADED_IMAGE_HANDLE) return false;
+    if (icon_handle == Settings::INVALID_IMAGE_HANDLE) return false;
     std::unique_lock lock(global_mutex, std::try_to_lock);
     if (!lock) return false;
-    int &icon_handle = achieved ? ach.icon_handle : ach.icon_gray_handle;
     if (Settings::UNLOADED_IMAGE_HANDLE == icon_handle) { // not loaded yet
         icon_handle = get_steam_client()->steam_user_stats->get_achievement_icon_handle(ach.name, achieved);
     }
@@ -2588,29 +2555,9 @@ void Steam_Overlay::render_main_window()
             ImGui::SetNextWindowBgAlpha(1.0f);
             ImGui::SetNextWindowPos(ImVec2(ImGui::GetFontSize() * 4, std::max(ImGui::GetFontSize() * 10, io.DisplaySize.y * 0.15f)), ImGuiCond_FirstUseEver);
             if (ImGui::Begin(translationAchievementWindow[current_language], &show_achievements)) {
-                // Build sorted index lists: unlocked by time desc, locked in API order
-                std::vector<size_t> unlocked_idx, locked_idx;
-                unlocked_idx.reserve(achievements.size());
-                locked_idx.reserve(achievements.size());
-                for (size_t i = 0; i < achievements.size(); ++i) {
-                    if (achievements[i].achieved)
-                        unlocked_idx.push_back(i);
-                    else
-                        locked_idx.push_back(i);
-                }
-                std::sort(unlocked_idx.begin(), unlocked_idx.end(),
-                    [this](size_t a, size_t b) {
-                        return achievements[a].unlock_time > achievements[b].unlock_time;
-                    });
-                std::sort(locked_idx.begin(), locked_idx.end(),
-                    [this](size_t a, size_t b) {
-                        float pct_a = achievements[a].unlock_percentage;
-                        float pct_b = achievements[b].unlock_percentage;
-                        if (pct_a < 0.0f && pct_b < 0.0f) return false;
-                        if (pct_a < 0.0f) return false;
-                        if (pct_b < 0.0f) return true;
-                        return pct_a > pct_b;
-                    });
+                achievement_order.refresh(achievements);
+                const auto &unlocked_idx = achievement_order.unlocked;
+                const auto &locked_idx = achievement_order.locked;
 
                 // Keep the summary visible when scrolling or collapsing either section.
                 const size_t total = achievements.size();
@@ -2625,21 +2572,14 @@ void Steam_Overlay::render_main_window()
                     const bool achieved = x.achieved;
                     const bool hidden = x.hidden && !achieved;
 
-                    if (x.unlock_percentage < 0.0f && x.name.size()) {
-                        std::unique_lock lock(global_mutex, std::try_to_lock);
-                        if (lock) x.unlock_percentage = static_cast<float>(
-                            get_steam_client()->steam_user_stats->GetAchievementUnlockPercentage(x.name.c_str()));
-                    }
-
                     // Load only the icon matching the current state.
                     // The other variant is loaded by the background pagination or on state change.
-                    try_load_ach_icon(x, achieved, settings->paginated_achievements_icons == 0);
+                    const bool has_icon = try_load_ach_icon(x, achieved, settings->paginated_achievements_icons == 0);
 
                     ImGui::Separator();
 
                     bool could_create_ach_table_entry = false;
-                    auto *icon_rsrc = achieved ? x.icon : x.icon_gray;
-                    if (icon_rsrc && icon_rsrc->GetResourceId() != 0) {
+                    if (has_icon) {
                         if (ImGui::BeginTable(x.name.c_str(), 2)) {
                             could_create_ach_table_entry = true;
 
@@ -2648,45 +2588,44 @@ void Steam_Overlay::render_main_window()
                             ImGui::TableNextRow(ImGuiTableRowFlags_None, settings->overlay_appearance.icon_size);
 
                             ImGui::TableSetColumnIndex(0);
-                            if (icon_rsrc->GetResourceId() != 0) {
-                                ImGui::Image(
-                                    icon_rsrc->GetResourceId(),
-                                    ImVec2(settings->overlay_appearance.icon_size, settings->overlay_appearance.icon_size)
-                                );
+                            auto *icon_rsrc = achieved ? x.icon : x.icon_gray;
+                            ImGui::Image(
+                                icon_rsrc->GetResourceId(),
+                                ImVec2(settings->overlay_appearance.icon_size, settings->overlay_appearance.icon_size)
+                            );
 
-                                if (achieved && x.unlock_percentage >= 0.0f && x.unlock_percentage <= 10.0f) {
-                                    const ImVec2 icon_min = ImGui::GetItemRectMin();
-                                    const ImVec2 icon_max = ImGui::GetItemRectMax();
-                                    ImDrawList* dl = ImGui::GetWindowDrawList();
-                                    // Glowing border: a solid gold inner line + a few semi-transparent
-                                    // concentric outlines expanding outward, fading to transparent.
-                                    const float rounding = settings->overlay_appearance.notification_rounding;
-                                    const int   steps = 3;
-                                    const float step_px = 1.5f;
-                                    const float max_expand = step_px * (float)steps;
-                                    // Clip to the child window bounds on Y so the glow doesn't
-                                    // bleed when the achievement scrolls out of view, but still
-                                    // extend past the table cell on X for the full glow width.
-                                    const ImVec2 win_min = ImGui::GetWindowPos();
-                                    const ImVec2 win_max = ImVec2(
-                                        win_min.x + ImGui::GetWindowWidth(),
-                                        win_min.y + ImGui::GetWindowHeight());
-                                    dl->PushClipRect(
-                                        ImVec2(icon_min.x - max_expand, (std::max)(icon_min.y - max_expand, win_min.y)),
-                                        ImVec2(icon_max.x + max_expand, (std::min)(icon_max.y + max_expand, win_max.y)),
-                                        false);
-                                    for (int i = steps; i >= 1; --i) {
-                                        float expand = step_px * (float)i;
-                                        ImVec2 lo(icon_min.x - expand, icon_min.y - expand);
-                                        ImVec2 hi(icon_max.x + expand, icon_max.y + expand);
-                                        int a = (int)(90.0f * (1.0f - (float)(i - 1) / (float)steps));
-                                        dl->AddRect(lo, hi, IM_COL32(218, 165, 32, a), rounding + expand, 0, 2.0f);
-                                    }
-                                    // Solid bright inner line
-                                    dl->AddRect(icon_min, icon_max,
-                                                IM_COL32(255, 215, 90, 220), rounding, 0, 2.0f);
-                                    dl->PopClipRect();
+                            if (achieved && x.unlock_percentage >= 0.0f && x.unlock_percentage <= 10.0f) {
+                                const ImVec2 icon_min = ImGui::GetItemRectMin();
+                                const ImVec2 icon_max = ImGui::GetItemRectMax();
+                                ImDrawList* dl = ImGui::GetWindowDrawList();
+                                // Glowing border: a solid gold inner line + a few semi-transparent
+                                // concentric outlines expanding outward, fading to transparent.
+                                const float rounding = settings->overlay_appearance.notification_rounding;
+                                const int   steps = 3;
+                                const float step_px = 1.5f;
+                                const float max_expand = step_px * (float)steps;
+                                // Clip to the child window bounds on Y so the glow doesn't
+                                // bleed when the achievement scrolls out of view, but still
+                                // extend past the table cell on X for the full glow width.
+                                const ImVec2 win_min = ImGui::GetWindowPos();
+                                const ImVec2 win_max = ImVec2(
+                                    win_min.x + ImGui::GetWindowWidth(),
+                                    win_min.y + ImGui::GetWindowHeight());
+                                dl->PushClipRect(
+                                    ImVec2(icon_min.x - max_expand, (std::max)(icon_min.y - max_expand, win_min.y)),
+                                    ImVec2(icon_max.x + max_expand, (std::min)(icon_max.y + max_expand, win_max.y)),
+                                    false);
+                                for (int i = steps; i >= 1; --i) {
+                                    float expand = step_px * (float)i;
+                                    ImVec2 lo(icon_min.x - expand, icon_min.y - expand);
+                                    ImVec2 hi(icon_max.x + expand, icon_max.y + expand);
+                                    int a = (int)(90.0f * (1.0f - (float)(i - 1) / (float)steps));
+                                    dl->AddRect(lo, hi, IM_COL32(218, 165, 32, a), rounding + expand, 0, 2.0f);
                                 }
+                                // Solid bright inner line
+                                dl->AddRect(icon_min, icon_max,
+                                            IM_COL32(255, 215, 90, 220), rounding, 0, 2.0f);
+                                dl->PopClipRect();
                             }
 
                             ImGui::TableSetColumnIndex(1);
@@ -2739,14 +2678,30 @@ void Steam_Overlay::render_main_window()
                     ImGui::Separator();
                 };
 
+                auto render_section = [&](const std::vector<size_t> &indices, desktop_achievements::Rows &rows) {
+                    const float start = ImGui::GetCursorPosY();
+                    const float top = ImGui::GetScrollY() - start;
+                    const float estimate = (std::max)(settings->overlay_appearance.icon_size,
+                        3.0f * ImGui::GetTextLineHeightWithSpacing()) + 2.0f * ImGui::GetStyle().ItemSpacing.y;
+                    rows.prepare(indices.size(), ImGui::GetContentRegionAvail().x, estimate);
+                    rows.visible(top, top + ImGui::GetWindowHeight(), [&](size_t i, float y) {
+                        ImGui::SetCursorPosY(start + y);
+                        const float before = ImGui::GetCursorPosY();
+                        render_ach(achievements[indices[i]]);
+                        return (std::max)(1.0f, ImGui::GetCursorPosY() - before);
+                    });
+                    // Reserve the entire section for the scrollbar and the next header.
+                    const float remaining = start + rows.offsets.back() - ImGui::GetCursorPosY();
+                    if (remaining > 0.0f)
+                        ImGui::Dummy(ImVec2(0, (std::max)(0.0f, remaining - ImGui::GetStyle().ItemSpacing.y)));
+                };
+
                 // --- Unlocked section ---
                 if (ImGui::CollapsingHeader(translationUnlocked[current_language], settings->overlay_appearance.unlocked_expanded ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None)) {
                     if (unlocked_idx.empty()) {
                         ImGui::TextDisabled("%s", translationNoUnlockedAchievements[current_language]);
                     } else {
-                        for (auto idx : unlocked_idx) {
-                            render_ach(achievements[idx]);
-                        }
+                        render_section(unlocked_idx, achievement_order.unlocked_rows);
                     }
                 }
 
@@ -2755,9 +2710,7 @@ void Steam_Overlay::render_main_window()
                     if (locked_idx.empty()) {
                         ImGui::TextDisabled("%s", translationAllAchievementsUnlocked[current_language]);
                     } else {
-                        for (auto idx : locked_idx) {
-                            render_ach(achievements[idx]);
-                        }
+                        render_section(locked_idx, achievement_order.locked_rows);
                     }
                 }
 
@@ -2879,32 +2832,19 @@ void Steam_Overlay::load_next_ach_icon()
     // this function only works when icons pagination is active, request-based loading is not supported too (pagination=0)
     if (!settings->overlay_upload_achs_icons_to_gpu || settings->paginated_achievements_icons <= 0 || achievements.empty()) return;
 
-    size_t linear_idx = last_loaded_ach_icon / 2; // 2 icons per achievement, 1 achieved, 1 unachieved
-    if (linear_idx >= achievements.size()) {
-        last_loaded_ach_icon = 0;
-        linear_idx = 0;
+    // A single pass per renderer generation. Stats loads CPU images in batches,
+    // so defer an unfinished handle without spinning or skipping it permanently.
+    const size_t index = last_loaded_ach_icon / 2;
+    if (index >= achievements.size() || std::chrono::steady_clock::now() < next_icon_attempt) return;
+    auto &ach = achievements[index];
+    const bool earned = (last_loaded_ach_icon % 2) == 0;
+    auto *resource = earned ? ach.icon : ach.icon_gray;
+    const int &handle = earned ? ach.icon_handle : ach.icon_gray_handle;
+    if (resource && !try_load_ach_icon(ach, earned, true) && handle == Settings::UNLOADED_IMAGE_HANDLE) {
+        next_icon_attempt = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        return;
     }
-
-#ifndef EMU_RELEASE_BUILD
-    auto now1 = std::chrono::high_resolution_clock::now();
-#endif
-
-    auto &ach = achievements.at(linear_idx);
     ++last_loaded_ach_icon;
-
-    bool achieved = last_loaded_ach_icon % 2 != 0;
-    auto &icon_rsrc = achieved ? ach.icon : ach.icon_gray;
-    // always force upload to GPU in background-loading mode (pagination > 0)
-    bool loaded = try_load_ach_icon(ach, achieved, true);
-
-#ifndef EMU_RELEASE_BUILD
-    if (loaded) {
-        auto now2 = std::chrono::high_resolution_clock::now();
-        auto dd = (unsigned)std::chrono::duration_cast<std::chrono::milliseconds>(now2 - now1).count();
-        PRINT_DEBUG("uploaded an achievement icon to GPU in %u ms", dd);
-    }
-#endif
-
 }
 
 void Steam_Overlay::SetupOverlay()
@@ -2949,6 +2889,7 @@ void Steam_Overlay::UnSetupOverlay()
         {
             std::lock_guard updates_lock(achievement_updates_mutex);
             achievement_updates.clear();
+            pending_percentages.clear();
         }
         notifications.clear();
         next_achievement = {};
@@ -3200,17 +3141,38 @@ void Steam_Overlay::AddAchievementNotification(const std::string &ach_name, nloh
     }
 }
 
+void Steam_Overlay::UpdateAchievementPercentages(std::map<std::string, float> percentages)
+{
+    if (settings->disable_overlay) return;
+    std::lock_guard lock(achievement_updates_mutex);
+    pending_percentages.swap(percentages);
+}
+
 void Steam_Overlay::apply_achievement_updates()
 {
+    std::unique_lock lock(achievement_updates_mutex);
+    if (achievement_updates.empty() && pending_percentages.empty()) return;
+    std::map<std::string, float> percentages;
     std::vector<AchievementUpdate> updates;
-    {
-        std::lock_guard lock(achievement_updates_mutex);
-        updates.swap(achievement_updates);
+    updates.swap(achievement_updates);
+    percentages.swap(pending_percentages);
+    lock.unlock();
+
+    if (!percentages.empty()) {
+        auto refresh = [&](Overlay_Achievement &ach) {
+            const auto pct = percentages.find(ach.name);
+            if (pct != percentages.end()) ach.unlock_percentage = pct->second;
+        };
+        for (auto &ach : achievements) refresh(ach);
+        for (auto &item : achievement_queue) if (!item.ach.preview) refresh(item.ach);
+        achievement_order.dirty = vr_dashboard_list_dirty = true;
     }
     for (const auto &event : updates) {
         auto it = std::find_if(achievements.begin(), achievements.end(),
             [&event](const auto &a) { return a.name == event.name; });
         if (it == achievements.end()) continue;
+        if (it->achieved != event.earned || it->unlock_time != event.unlock_time)
+            achievement_order.dirty = true;
         it->achieved = event.earned;
         it->unlock_time = event.unlock_time;
         it->progress = event.progress;

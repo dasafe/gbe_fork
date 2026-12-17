@@ -1,6 +1,7 @@
 // Build with EMU_OVERLAY, vr_overlay.cpp and vr_toast_image.cpp.
 // This test supplies the Runtime methods instead of linking vr_runtime.cpp.
 #include "overlay/controller_toggle.h"
+#include "overlay/achievement_list.h"
 #include "overlay/frame_average.h"
 #include "overlay/vr_overlay.h"
 #include "overlay/vr_translations.h"
@@ -117,6 +118,53 @@ void *Runtime::resolve(const char *version, bool) {
     if (use_hand && !std::strcmp(version, k_IVRSystem_Version)) return &tracking;
     return std::strcmp(version, k_IVROverlay_Version) == 0 ? &fake : nullptr;
 }
+}
+
+static void test_achievement_list()
+{
+    struct Entry { bool achieved; uint32_t unlock_time; float unlock_percentage; };
+    std::vector<Entry> items{
+        {false, 0, -1}, {true, 10, 4}, {false, 0, 0},
+        {true, 30, 7}, {false, 0, 12}, {false, 0, 12}
+    };
+    desktop_achievements::Order order;
+    order.refresh(items);
+    assert((order.unlocked == std::vector<size_t>{3, 1}));
+    assert((order.locked == std::vector<size_t>{4, 5, 2, 0}));
+    items[0].unlock_percentage = 68;
+    order.dirty = true;
+    order.refresh(items);
+    assert(order.locked.front() == 0);
+
+    auto &rows = order.locked_rows;
+    rows.prepare(4, 320, 80);
+    size_t calls = 0;
+    rows.visible(80, 195, [&](size_t i, float y) {
+        ++calls;
+        assert(i == calls);
+        assert(y == (i == 1 ? 80 : 180));
+        return i == 1 ? 100.f : 50.f;
+    });
+    assert(calls == 2);
+    assert((rows.offsets == std::vector<float>{0, 80, 180, 230, 310}));
+    order.refresh(items);
+    assert(rows.first(229) == 2 && rows.first(230) == 3);
+    assert(rows.first(310) == 4);
+    rows.prepare(4, 640, 80);
+    assert(rows.offsets.back() == 320);
+
+    items[0] = {true, 42, 68};
+    order.dirty = true;
+    order.refresh(items);
+    assert(rows.offsets.empty() && order.unlocked.front() == 0);
+    rows.prepare(10000, 640, 80);
+    calls = 0;
+    rows.visible(799600, 800000, [&](size_t i, float) {
+        assert(i >= 9995);
+        ++calls;
+        return 80.f;
+    });
+    assert(calls == 5);
 }
 
 static void test_inputs_and_timing()
@@ -422,6 +470,7 @@ int main()
 #else
     setenv("TMPDIR", dir.c_str(), 1);
 #endif
+    test_achievement_list();
     test_inputs_and_timing();
     test_text();
     test_dashboard();

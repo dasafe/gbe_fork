@@ -559,7 +559,7 @@ void Steam_User_Stats::fetch_and_update_global_percentages()
     }
 
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    unsigned matches = 0;
+    std::map<std::string, float> percentages;
     for (const auto &entry : ach_pct) {
         try {
             std::string api_name = entry["name"];
@@ -575,17 +575,19 @@ void Steam_User_Stats::fetch_and_update_global_percentages()
                 continue;
             }
 
+            if (!(percent >= 0.0f && percent <= 100.0f)) continue;
             auto it = defined_achievements_find(api_name);
             if (it != defined_achievements.end()) {
                 it.value()["unlock_percentage"] = percent;
-                ++matches;
+                percentages[it->at("name").get<std::string>()] = percent;
             }
         } catch (...) {
             continue;
         }
     }
 
-    PRINT_DEBUG("Updated unlock_percentage for %u/%zu achievements", matches, ach_pct.size());
+    PRINT_DEBUG("Updated unlock_percentage for %zu/%zu achievements", percentages.size(), ach_pct.size());
+    if (overlay && !percentages.empty()) overlay->UpdateAchievementPercentages(std::move(percentages));
     save_achievements_db();
 }
 

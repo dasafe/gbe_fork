@@ -15,6 +15,7 @@
 #include "InGameOverlay/RendererHook.h"
 #include "InGameOverlay/ImGui/imgui.h"
 #include "overlay/steam_overlay_stats.h"
+#include "overlay/achievement_list.h"
 #include "overlay/vr_overlay.h"
 #include "overlay/controller_toggle.h"
 
@@ -94,7 +95,9 @@ struct Notification
     int id{};
     uint8 type{};
     bool expired = false;
-    std::chrono::milliseconds start_time{};
+    std::chrono::steady_clock::time_point started{};
+    std::chrono::milliseconds timestamp{};
+    float measured_width{}, measured_height{}, measured_font_size{};
     std::string message{};
     std::pair<const Friend, friend_window_state>* frd{};
     std::optional<Overlay_Achievement> ach{};
@@ -140,7 +143,9 @@ class Steam_Overlay
     std::string show_url{};
 
     std::vector<Overlay_Achievement> achievements{};
+    desktop_achievements::Order achievement_order{};
     size_t last_loaded_ach_icon{};
+    std::chrono::steady_clock::time_point next_icon_attempt{};
     
     bool show_overlay = false;
     bool show_user_info = false;
@@ -183,6 +188,7 @@ class Steam_Overlay
     };
     std::mutex achievement_updates_mutex{};
     std::vector<AchievementUpdate> achievement_updates{};
+    std::map<std::string, float> pending_percentages{};
     void apply_achievement_updates();
 
     // Rate-limiting queue for achievement notifications
@@ -381,7 +387,7 @@ class Steam_Overlay
     void build_friend_window(Friend const& frd, friend_window_state &state);
     std::chrono::milliseconds get_notification_duration(notification_type type);
     // Notifications like achievements, chat and invitations
-    void set_next_notification_pos(std::pair<float, float> scrn_size, std::chrono::milliseconds elapsed, std::chrono::milliseconds duration, const Notification &noti, struct NotificationsCoords &coords);
+    void set_next_notification_pos(std::pair<float, float> scrn_size, std::chrono::milliseconds elapsed, std::chrono::milliseconds duration, Notification &noti, struct NotificationsCoords &coords);
     // factor controlling the amount of sliding during the animation, 0 means disabled
     float animate_factor(std::chrono::milliseconds elapsed, std::chrono::milliseconds duration);
     void add_ach_progressbar(const Overlay_Achievement &ach);
@@ -461,6 +467,8 @@ public:
 
     void AddAchievementNotification(const std::string &ach_name, nlohmann::json const& ach, bool for_progress);
 
+    void UpdateAchievementPercentages(std::map<std::string, float> percentages);
+
     // Rate-limiting queue functions
     void process_achievement_queue();
 };
@@ -499,6 +507,7 @@ public:
     void FriendDisconnect(Friend _friend) {}
 
     void AddAchievementNotification(const std::string &ach_name, nlohmann::json const& ach, bool for_progress) {}
+    void UpdateAchievementPercentages(std::map<std::string, float>) {}
     void process_achievement_queue() {}
 };
 
