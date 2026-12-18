@@ -30,7 +30,7 @@ jobs:
         id: "emu-deps-cache-step"
         uses: actions/cache@v5
         with:
-          key: "${{ env.DEPS_CACHE_KEY }}-${{ env.PREMAKE_ACTION }}"
+          key: "${{ env.DEPS_CACHE_KEY }}-${{ env.PREMAKE_ACTION }}-9ed52894"
           path: "${{ env.DEPS_CACHE_DIR }}/${{ env.PREMAKE_ACTION }}"
 
       # we need branch because it has build scripts
