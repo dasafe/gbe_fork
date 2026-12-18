@@ -50,6 +50,7 @@ struct TestOverlay : IVROverlay_028 {
     uint32_t last_device = 0;
     HmdMatrix34_t last_matrix{};
     int scene_uploads = 0;
+    int edge_green = 0, glow_alpha = 0;
     int widths = 0;
     float width = 0;
     uint32_t toast_height = 0;
@@ -90,7 +91,14 @@ struct TestOverlay : IVROverlay_028 {
     Error SetOverlayMouseScale(Handle, const HmdVector2_t *) override { return ok; }
     Error SetOverlayRaw(Handle handle, void *pixels, uint32_t w, uint32_t h, uint32_t bpp) override {
         assert(pixels && w && h && bpp == 4);
-        if (handle == 1) { ++scene_uploads; toast_height = h; }
+        if (handle == 1) {
+            ++scene_uploads;
+            toast_height = h;
+            if (h > 31) {
+                edge_green = static_cast<uint8_t *>(pixels)[(31*w + w/2)*4 + 1];
+                glow_alpha = static_cast<uint8_t *>(pixels)[(20*w + w/2)*4 + 3];
+            }
+        }
         ++uploads;
         return fail_upload ? static_cast<Error>(1) : ok;
     }
@@ -120,9 +128,9 @@ void *Runtime::resolve(const char *version, bool) {
 }
 }
 
-static void test_desktop_rarity()
+static void test_achievement_effects()
 {
-    using namespace desktop_achievements;
+    using namespace achievement_effect;
     assert(rarity(false, 0.5f) == Rarity::common);
     assert(rarity(true, -1.0f) == Rarity::common);
     assert(rarity(true, 0.0f) == Rarity::legendary);
@@ -131,20 +139,52 @@ static void test_desktop_rarity()
     assert(rarity(true, 10.0f) == Rarity::epic);
     assert(rarity(true, 10.01f) == Rarity::common);
 
-    assert(legendary_highlight(-100, 6000).intensity == 0);
-    assert(legendary_highlight(0, 6000).intensity == 0);
-    const auto start = legendary_highlight(320, 6000);
-    assert(start.icon_flash == 1.0f && start.sparkle < 0.1f);
-    const auto peak = legendary_highlight(800, 6000);
-    assert(peak.position == 0.5f && peak.intensity == 1.0f);
-    assert(peak.sparkle > peak.icon_flash);
-    const auto fade = legendary_highlight(1200, 6000);
-    assert(fade.intensity > 0 && fade.intensity < 1);
-    assert(fade.icon_flash == 0 && fade.sparkle == 0);
-    assert(legendary_highlight(1600, 6000).intensity == 0);
-    assert(legendary_highlight(1800, 6000).intensity == 0);
-    assert(legendary_highlight(150, 300).intensity == 1.0f);
-    assert(legendary_highlight(300, 300).intensity == 0);
+    assert(legendary_sweep(449, 6000).strength == 0);
+    assert(legendary_sweep(450, 6000).strength == 0);
+    const auto peak = legendary_sweep(800, 6000);
+    assert(peak.strength == 1 && peak.pulse == 1);
+    assert(std::abs(peak.at(0) - .41f) < .001f && std::abs(peak.at(1) - .59f) < .001f);
+    assert(legendary_sweep(1149, 6000).strength > 0);
+    assert(legendary_sweep(1150, 6000).strength == 0);
+    assert(legendary_sweep(150, 300).strength == 1);
+    assert(legendary_sweep(300, 300).strength == 0);
+
+    VRToastImageRequest request;
+    request.title = "LEGENDARY";
+    request.description = std::string(500, 'A');
+    request.achieved = true;
+    request.tier = Rarity::legendary;
+    VRToastImage original, frame, flipped, flipped_frame;
+    assert(ComposeVRToastImage(request, original));
+    assert(original.height > original.HEIGHT);
+    ComposeVRLegendaryFrame(original, frame, peak);
+    const int w = original.WIDTH, h = int(original.height);
+    auto pixel = [&](const VRToastImage &image, int x, int y) {
+        return &image.rgba[(w*y+x)*4];
+    };
+    const int top = int(peak.at(31.5f/h)*w), bottom = int(peak.at(1-31.5f/h)*w);
+    assert(pixel(original,top,31)[1] == 100);
+    assert(pixel(frame,top,31)[1] > 240 && pixel(frame,bottom,h-32)[1] > 240);
+    assert(pixel(frame,bottom,31)[1] == 100);
+    assert(pixel(frame,w/2,20)[3] > pixel(original,w/2,20)[3]);
+    assert(pixel(frame,w/2,40)[0] > pixel(original,w/2,40)[0]);
+    size_t bright = 0;
+    for (size_t i = 0; i < original.rgba.size(); i += 4) {
+        if (original.rgba[i+1] > 230) {
+            assert(!std::memcmp(&frame.rgba[i], &original.rgba[i], 4));
+            ++bright;
+        }
+    }
+    assert(bright > 0);
+    request.flip_y = true;
+    assert(ComposeVRToastImage(request, flipped));
+    ComposeVRLegendaryFrame(flipped, flipped_frame, peak);
+    for (int y = 0; y < h; ++y)
+        assert(!std::memcmp(pixel(frame,0,y),pixel(flipped_frame,0,h-1-y),w*4));
+    ComposeVRLegendaryFrame(original, frame, legendary_sweep(1150,6000));
+    assert(frame.rgba == original.rgba);
+    request.for_progress = true;
+    assert(ComposeVRToastImage(request, frame) && frame.tier == Rarity::common);
 }
 
 static void test_achievement_list()
@@ -374,7 +414,7 @@ static void test_wrist_effects()
     bridge.Tick();
     VRToastImageRequest r;
     r.title = "Rare";
-    r.rare = true;
+    r.tier = achievement_effect::Rarity::epic;
     r.animation_ms = 350;
     assert(bridge.ShowAchievement(r, 4000));
     assert(fake.last_device == 1 && fake.opacity < 1);
@@ -394,6 +434,30 @@ static void test_wrist_effects()
     std::this_thread::sleep_for(std::chrono::milliseconds(620));
     bridge.Tick();
     assert(fake.scene_uploads == before + 2);
+}
+
+static void test_legendary_wrist()
+{
+    VROverlayConfig cfg;
+    VROverlayBridge bridge(cfg);
+    bridge.Tick();
+    VRToastImageRequest r;
+    r.title = "Legendary";
+    r.achieved = true;
+    r.tier = achievement_effect::Rarity::legendary;
+    r.animation_ms = 100;
+    assert(bridge.ShowAchievement(r, 4000));
+    const int initial = fake.scene_uploads;
+    const int base_alpha = fake.glow_alpha;
+    assert(fake.last_device == 1 && fake.edge_green == 100);
+    std::this_thread::sleep_for(std::chrono::milliseconds(890));
+    bridge.Tick();
+    assert(fake.scene_uploads == initial + 1 && fake.glow_alpha > base_alpha);
+    std::this_thread::sleep_for(std::chrono::milliseconds(440));
+    bridge.Tick();
+    assert(fake.scene_uploads == initial + 2 && fake.edge_green == 100 && fake.glow_alpha == base_alpha);
+    bridge.Tick();
+    assert(fake.scene_uploads == initial + 2);
 }
 
 static void test_tracking()
@@ -497,13 +561,14 @@ int main()
 #else
     setenv("TMPDIR", dir.c_str(), 1);
 #endif
-    test_desktop_rarity();
+    test_achievement_effects();
     test_achievement_list();
     test_inputs_and_timing();
     test_text();
     test_dashboard();
     test_native();
     test_wrist_effects();
+    test_legendary_wrist();
     test_tracking();
     test_history_and_preview();
     assert(std::filesystem::file_size(dir / "gbe_vr_achievement_toast.png") > 0);

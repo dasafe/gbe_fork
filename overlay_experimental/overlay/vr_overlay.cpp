@@ -13,6 +13,7 @@
 #include <utility>
 
 using namespace std::chrono_literals;
+using achievement_effect::Rarity;
 
 // Companion files are snapshots. Coalesce pending images if compression is
 // slower than the producer, while keeping the last twenty history entries.
@@ -86,7 +87,8 @@ public:
         if (history.size() > 20) history.pop_back();
         Toast snapshot{std::move(image),
             {{"name", r.name}, {"title", r.title}, {"description", r.description}, {"achieved", r.achieved},
-             {"for_progress", r.for_progress}, {"rare", r.rare}, {"progress", r.progress},
+             {"for_progress", r.for_progress}, {"rare", r.tier != Rarity::common}, {"legendary", r.tier == Rarity::legendary},
+             {"progress", r.progress},
              {"max_progress", r.max_progress}, {"anchor", vr_anchor_name(cfg.anchor)}, {"width_m", cfg.width_m}},
             {{"history", history}}};
         std::lock_guard lock(mutex);
@@ -402,9 +404,10 @@ bool VROverlayBridge::show(VRToastImage &img, Scene kind, uint32_t duration_ms, 
     }
     visible = kind;
     original.rgba.clear();
-    if (kind != Scene::preview && request.rare) {
+    if (kind != Scene::preview && (img.tier == Rarity::epic || (img.tier == Rarity::legendary && animation_ms))) {
         original = img;
-        next_shimmer = started + std::chrono::milliseconds(animation_ms) + 450ms;
+        const int delay = img.tier == Rarity::legendary ? achievement_effect::delay(int(duration_ms)) : achievement_effect::delay_ms;
+        next_shimmer = started + std::chrono::milliseconds(animation_ms) + std::chrono::milliseconds(delay);
     }
     return true;
 }
@@ -412,9 +415,14 @@ bool VROverlayBridge::show(VRToastImage &img, Scene kind, uint32_t duration_ms, 
 void VROverlayBridge::update_shimmer(Clock::time_point now)
 {
     if (original.rgba.empty() || now < next_shimmer || !valid()) return;
-    const auto elapsed = now - started - std::chrono::milliseconds(animation_ms) - 450ms;
+    const auto slide = std::chrono::milliseconds(animation_ms);
+    const auto stationary = now - started - slide;
+    const bool legendary = original.tier == Rarity::legendary;
+    const int duration = int(std::chrono::duration_cast<std::chrono::milliseconds>(visible_until - started - 2*slide).count());
+    const int delay = legendary ? achievement_effect::delay(duration) : achievement_effect::delay_ms;
+    const auto elapsed = stationary - std::chrono::milliseconds(delay);
     const int width = VRToastImage::WIDTH, height = int(original.height);
-    if (elapsed >= 700ms) {
+    if (elapsed >= std::chrono::milliseconds(achievement_effect::sweep_ms) || (legendary && now >= visible_until - slide)) {
         if (!overlay->SetOverlayRaw(scene, original.rgba.data(), width, height, 4))
             original.rgba.clear();
         return;
@@ -422,8 +430,14 @@ void VROverlayBridge::update_shimmer(Clock::time_point now)
     // Same diagonal sweep and tint as the desktop. Limit raw uploads to
     // the brief effect and reuse the scratch buffer across frames.
     next_shimmer = now + 42ms;
+    if (legendary) {
+        const int age = int(std::chrono::duration_cast<std::chrono::milliseconds>(stationary).count());
+        ComposeVRLegendaryFrame(original, shimmer, achievement_effect::legendary_sweep(age, duration));
+        overlay->SetOverlayRaw(scene, shimmer.rgba.data(), width, height, 4);
+        return;
+    }
     if (previous_band < 0) shimmer = original;
-    const float t = std::chrono::duration<float, std::milli>(elapsed).count() / 700.f;
+    const float t = std::chrono::duration<float, std::milli>(elapsed).count() / achievement_effect::sweep_ms;
     const float band = width * 0.18f;
     const float left = -band + t * (width + 2 * band);
     // Restore only the strip touched by the previous frame.
@@ -450,6 +464,7 @@ void VROverlayBridge::update_shimmer(Clock::time_point now)
 bool VROverlayBridge::ShowAchievement(VRToastImageRequest request, uint32_t default_duration_ms)
 {
     if (!WantsToast() || Busy()) return false;
+    if (request.for_progress) request.tier = Rarity::common;
     set_style(request);
     VRToastImage image;
     if (!ComposeVRToastImage(request, image, &font, description_font.empty() ? &font : &description_font)) return false;
@@ -507,7 +522,7 @@ void VROverlayBridge::remember(const VRToastImageRequest &request)
         event.progress = request.progress;
         event.max_progress = request.max_progress;
         event.achieved = request.achieved;
-        event.rare = request.rare;
+        event.tier = request.tier;
     }
     if (view.history && view.selected != SIZE_MAX) ++view.selected;
     history.insert(history.begin(),std::move(event));
@@ -608,12 +623,12 @@ void VROverlayBridge::preview(bool test)
     if (sample == VRSample::real && entry && !entry->hidden) {
         request.title = entry->title;
         request.description = entry->description;
-        request.rare = entry->rare;
+        request.tier = entry->tier;
         request.for_progress = !entry->achieved && entry->max_progress;
         request.progress = entry->progress;
         request.max_progress = entry->max_progress;
     } else if (sample == VRSample::rare) {
-        request.rare = true;
+        request.tier = Rarity::epic;
         request.description = t.rare;
     } else if (sample == VRSample::progress) {
         request.for_progress = true;

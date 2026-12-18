@@ -274,10 +274,13 @@ struct Text {
 
 } // namespace
 
+using achievement_effect::Rarity;
+static constexpr int glow_inset = 27, frame_width = 8, margin = 48, icon_box = 288;
+
 bool ComposeVRToastImage(const VRToastImageRequest &req, VRToastImage &out, const VRFont *font, const VRFont *description_font)
 {
     if (req.title.empty() && req.description.empty()) return false;
-    constexpr int W = VRToastImage::WIDTH, margin = 48, icon_box = 288;
+    constexpr int W = VRToastImage::WIDTH;
     const bool icon = req.icon_size && req.icon_size <= 16384 &&
                       req.icon_rgba.size() == size_t(req.icon_size) * req.icon_size * 4;
     const int text_x = icon ? margin + icon_box + 40 : margin;
@@ -296,11 +299,15 @@ bool ComposeVRToastImage(const VRToastImageRequest &req, VRToastImage &out, cons
     const auto H = out.height;
     Canvas cv(W, H);
     // Draw nested rounded rectangles from the outside in. Four translucent
-    // rings surround the gold frame, as on the desktop.
+    // rings surround the accent frame, as on the desktop.
     auto channel = [](float c) { return uint8_t(std::clamp(c, 0.0f, 1.0f) * 255 + 0.5f); };
     const auto *bg = req.background;
     const auto alpha = channel(bg[3]);
-    const uint32_t inset = req.rare ? 27 : 0;
+    out.tier = req.for_progress ? Rarity::common : req.tier;
+    out.flipped = req.flip_y;
+    out.has_icon = icon;
+    out.background = {channel(bg[0]), channel(bg[1]), channel(bg[2]), alpha};
+    const uint32_t inset = out.tier == Rarity::common ? 0 : glow_inset;
     const float radius = std::clamp(req.rounding, 0.0f, 32.0f) * 4.5f;
     auto layer = [&](uint32_t gap, float round, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
         for (uint32_t y = gap; y < H - gap; ++y) {
@@ -309,14 +316,18 @@ bool ComposeVRToastImage(const VRToastImageRequest &req, VRToastImage &out, cons
             cv.rect(left, y, W - left, y + 1, r, g, b, a);
         }
     };
-    if (req.rare) {
+    if (out.tier == Rarity::legendary) {
+        for (int ring = 4; ring > 0; --ring)
+            layer(inset - ring * 6, radius + ring * 6, 222, 54, 91, (5 - ring) * 45 * alpha / 255);
+        layer(inset, radius, 255, 100, 124, 235 * alpha / 255);
+    } else if (out.tier == Rarity::epic) {
         for (int ring = 4; ring > 0; --ring)
             layer(inset - ring * 6, radius + ring * 6, 218, 165, 32, (5 - ring) * 45 * alpha / 255);
         layer(inset, radius, 255, 215, 90, 220 * alpha / 255);
     } else {
         layer(inset, radius, 255, 255, 255, 209 * alpha / 255);
     }
-    layer(inset + 8, std::max(0.0f, radius - 8), channel(bg[0]), channel(bg[1]), channel(bg[2]), alpha);
+    layer(inset + frame_width, std::max(0.0f, radius - frame_width), out.background[0], out.background[1], out.background[2], alpha);
 
     if (icon)
         cv.blit_rgba(margin, (H - icon_box) / 2, icon_box, icon_box,
@@ -346,6 +357,71 @@ bool ComposeVRToastImage(const VRToastImageRequest &req, VRToastImage &out, cons
 
     out.rgba = std::move(cv.px);
     return true;
+}
+
+namespace {
+constexpr int pearl_radius = int(VRToastImage::WIDTH * achievement_effect::Sweep::radius);
+using Pixel = std::array<uint8_t, 4>;
+
+// Tabulate once: each scanline uses the same colours with a different offset.
+template<size_t N>
+auto gradient(const std::array<achievement_effect::Stop, N> &stops)
+{
+    std::array<Pixel, 2 * pearl_radius + 1> result{};
+    size_t i = 1;
+    for (int x = -pearl_radius; x <= pearl_radius; ++x) {
+        const float u = float(x) / pearl_radius;
+        while (stops[i].x < u) ++i;
+        const auto &a = stops[i-1], &b = stops[i];
+        const float t = (u - a.x) / (b.x - a.x);
+        auto mix = [t](int l, int r) { return uint8_t(l + t * (r - l) + .5f); };
+        result[x + pearl_radius] = {mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b), mix(a.alpha, b.alpha)};
+    }
+    return result;
+}
+}
+
+void ComposeVRLegendaryFrame(const VRToastImage &original, VRToastImage &out, achievement_effect::Sweep sweep)
+{
+    out = original;
+    if (sweep.strength <= 0 || original.tier != Rarity::legendary) return;
+    static const auto band = gradient(achievement_effect::pearl);
+    static const auto edge = gradient(achievement_effect::reflection);
+    constexpr int width = VRToastImage::WIDTH;
+    const int height = int(original.height);
+    const int strength = int(original.background[3] * sweep.strength);
+    const int glow = int(180 + 65 * sweep.pulse);
+    const int icon_top = (height - icon_box) / 2;
+
+    for (int y = 0; y < height; ++y) {
+        auto *row = out.rgba.data() + (original.flipped ? height - 1 - y : y) * width * 4;
+        const int center = int(sweep.at((y + .5f) / height) * width);
+        const int top = (std::min)(y, height - 1 - y);
+        const bool icon_row = original.has_icon && y >= icon_top && y < icon_top + icon_box;
+        const int left = (std::max)(0, center - pearl_radius);
+        const int right = (std::min)(width, center + pearl_radius + 1);
+        // Only the perimeter needs an alpha pulse outside the moving band.
+        const int rim = top < glow_inset ? width : glow_inset;
+        auto brighten = [glow](uint8_t *p) {
+            if (p[0] == 222 && p[1] == 54 && p[2] == 91)
+                p[3] = uint8_t(p[3] * glow / 180);
+        };
+        for (int x = 0; x < rim; ++x) brighten(row + 4*x);
+        if (rim < width)
+            for (int x = width-rim; x < width; ++x) brighten(row + 4*x);
+
+        for (int x = left; x < right; ++x) {
+            auto *p = row + 4*x;
+            const bool frame = top >= glow_inset && top < glow_inset + frame_width &&
+                               p[0] == 255 && p[1] == 100 && p[2] == 124;
+            const bool icon = icon_row && x >= margin && x < margin + icon_box;
+            // Do not tint any part of the text, including antialiasing and shadows.
+            if (!frame && !icon && std::memcmp(p, original.background.data(), 4)) continue;
+            const auto &color = (frame ? edge : band)[x - center + pearl_radius];
+            const int a = color[3] * strength / 255;
+            for (int c = 0; c < 3; ++c) p[c] = uint8_t((p[c] * (255-a) + color[c] * a) / 255);
+        }
+    }
 }
 
 namespace {
@@ -406,7 +482,8 @@ struct Panel {
             cv.blit_rgba(x,y,side,side,reinterpret_cast<const uint8_t *>(e.icon_rgba.data()),e.icon_size,e.icon_size);
         else
             label(e.hidden ? "?" : (e.achieved ? "+" : "-"),x+side/3,y+side/4,side/2,side/2,0xaec4da);
-        if (e.rare) cv.rect_outline(x,y,x+side,y+side,4,255,205,83,255);
+        if (e.tier == Rarity::legendary) cv.rect_outline(x,y,x+side,y+side,4,255,100,124,255);
+        else if (e.tier == Rarity::epic) cv.rect_outline(x,y,x+side,y+side,4,255,205,83,255);
     }
     void sample(const VRDashView &view) {
         const auto &image = *view.panel_sample;
@@ -469,7 +546,8 @@ bool ComposeVRDashboardImage(const std::vector<VRDashboardEntry> &entries, const
         const auto &e = entries[view.selected];
         ui.icon(e,40,130,158);
         ui.label(e.achieved ? t.unlocked : t.locked,224,142,450,34,e.achieved ? 0x9fe5bb : 0xb9c7d7);
-        ui.label((e.rare ? t.rare+"  " : "")+e.detail,690,142,300,30,e.rare ? 0xffd76c : 0xc3d2e7);
+        ui.label((e.tier == Rarity::epic ? t.rare+"  " : "")+e.detail,690,142,300,30,
+                 e.tier == Rarity::legendary ? 0xff647c : e.tier == Rarity::epic ? 0xffd76c : 0xc3d2e7);
         ui.label(e.date,224,199,745,29,0xb9c7d7);
         if (e.max_progress) {
             ui.progress(e,224,269,520);
@@ -507,7 +585,7 @@ bool ComposeVRDashboardImage(const std::vector<VRDashboardEntry> &entries, const
             ui.cv.rect(36,y,988,y+112,32,42,60,255);
             ui.icon(e,48,y+10,92);
             ui.label(e.title,162,y+12,654,32,e.achieved ? 0xffffff : 0xb7c5d9);
-            ui.label(e.detail,830,y+14,145,27,e.rare ? 0xffd76c : 0xb4cbe6);
+            ui.label(e.detail,830,y+14,145,27,e.tier == Rarity::legendary ? 0xff647c : e.tier == Rarity::epic ? 0xffd76c : 0xb4cbe6);
             ui.label(e.description,162,y+55,806,26,0xb0c3d9,view.body);
             ui.progress(e,162,y+94,800);
             ui.hit(Widget::entry,36,y,952,112,i);

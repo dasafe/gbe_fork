@@ -3,6 +3,7 @@
 
 // Raw RGBA for native uploads, optionally encoded as PNG for companion tools.
 #include "dll/vr_config.h"
+#include "overlay/achievement_effect.h"
 #include <unordered_map>
 #include <optional>
 #include <string>
@@ -29,7 +30,7 @@ struct VRToastImageRequest {
     uint32_t progress = 0;
     uint32_t max_progress = 0;
     bool for_progress = false;
-    bool rare = false;         // <=10% unlock rate: gold border
+    achievement_effect::Rarity tier = achievement_effect::Rarity::common;
     bool flip_y = false;
     float background[4] = {0.12f, 0.14f, 0.21f, 1.0f};
     float rounding = 10.0f;
@@ -43,6 +44,9 @@ struct VRToastImage {
     static constexpr uint32_t WIDTH = 1536;
     static constexpr uint32_t HEIGHT = 432, MAX_HEIGHT = 912;
     uint32_t height = HEIGHT;
+    achievement_effect::Rarity tier = achievement_effect::Rarity::common;
+    bool flipped{}, has_icon{};
+    std::array<uint8_t, 4> background{};
     std::vector<uint8_t> rgba{}; // WIDTH*height*4
 };
 
@@ -50,8 +54,10 @@ struct VRToastImage {
 bool ComposeVRToastImage(const VRToastImageRequest &req, VRToastImage &out, const VRFont *font = nullptr,
                          const VRFont *description_font = nullptr);
 
-// Dashboard achievements list (mirrors the flat achievements window:
-// unlocked gold first, then locked gray). 1024x1024 for the SteamVR tab.
+// Reuse the output buffer and keep the original (including glyphs) unchanged.
+void ComposeVRLegendaryFrame(const VRToastImage &original, VRToastImage &out, achievement_effect::Sweep sweep);
+
+// Dashboard achievements list, 1024x1024 for the SteamVR tab.
 struct VRDashboardEntry {
     std::string title{};
     std::string description{};
@@ -61,7 +67,7 @@ struct VRDashboardEntry {
     bool hidden{}, icon_checked{};
     std::string detail{}; // e.g. "12.5%" global unlock rate, may be empty
     bool achieved = false;
-    bool rare = false;    // achieved + <=10%: gold marker
+    achievement_effect::Rarity tier = achievement_effect::Rarity::common;
 };
 
 struct VRDashboardImage {
