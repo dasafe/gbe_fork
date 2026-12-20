@@ -646,13 +646,24 @@ SteamAPICall_t Steam_User_Stats::RequestGlobalAchievementPercentages()
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    global_percentages.refresh(defined_achievements);
+    apply_fetched_percentages();
+    const auto call = callback_results->reserveCallResult();
+    if (fetch_thread.joinable()) {
+        percentage_requests.push_back(call);
+    } else {
+        global_percentages.refresh(defined_achievements);
+        complete_percentage_request(call);
+    }
+    return call;
+}
+
+void Steam_User_Stats::complete_percentage_request(SteamAPICall_t call)
+{
     GlobalAchievementPercentagesReady_t data{};
     data.m_eResult = global_percentages.ranked.empty() ? k_EResultFail : k_EResultOK;
     data.m_nGameID = settings->get_local_game_id().ToUint64();
-    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
+    callback_results->addCallResult(call, data.k_iCallback, &data, sizeof(data));
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-    return ret;
 }
 
 int Steam_User_Stats::ranked_achievement(size_t index, char *name, uint32 length, float *percentage, bool *achieved)

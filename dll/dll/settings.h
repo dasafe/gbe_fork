@@ -309,6 +309,7 @@ public:
     // 0  == load icons only when they're requested
     // >0 == load icons in the background as mentioned above
     int paginated_achievements_icons = 10;
+    bool auto_fetch_achievement_percentages = true;
 
     // whether to record playtime
     bool record_playtime = false;

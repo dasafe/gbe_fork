@@ -173,9 +173,9 @@ Just look for "online json validator" on your web brower to valide your file.
 
 You can use https://steamdb.info/ to list items and attributes they have and put them into your .json, you can also use the command line tool `generate_emu_config`.
 
-In `achievements.json`, each achievement can optionally include an `unlock_percentage` field (0.0–100.0) with the global unlock rate for that achievement.  
-When present, the overlay displays it next to the achievement in the achievement list.  
-You can find achievement unlock percentages on SteamDB by checking a game's global achievement stats page (e.g. `https://steamdb.info/app/<appid>/stats/`).
+Each achievement can include an `unlock_percentage` from 0 to 100. Values up to 1% use the legendary effect, and values above 1% through 10% use the epic effect. A missing or invalid percentage has no rarity effect.
+
+When networking is enabled and `disable_lan_only=1`, the emulator can refresh these values from Steam at each launch. It updates only matching entries in the existing `steam_settings/achievements.json`, preserving names, translations, icons and the rest of the file. Set `auto_fetch_achievement_percentages=0` in `[main::stats]` to keep your local values.
 
 Keep in mind that some item are not valid to have in your inventory.  
 ---

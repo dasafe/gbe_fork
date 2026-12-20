@@ -1998,6 +1998,9 @@ static void parse_stats_features(class Settings *settings_client, class Settings
         settings_server->paginated_achievements_icons = static_cast<int>(val_server);
     }
 
+    settings_client->auto_fetch_achievement_percentages = ini.GetBoolValue("main::stats", "auto_fetch_achievement_percentages", settings_client->auto_fetch_achievement_percentages);
+    settings_server->auto_fetch_achievement_percentages = settings_client->auto_fetch_achievement_percentages;
+
     settings_client->record_playtime = ini.GetBoolValue("main::stats", "record_playtime", settings_client->record_playtime);
     settings_server->record_playtime = ini.GetBoolValue("main::stats", "record_playtime", settings_server->record_playtime);
 

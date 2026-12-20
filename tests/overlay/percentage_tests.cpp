@@ -1,4 +1,4 @@
-#include "dll/achievement_percentages.h"
+#include "dll/achievement_update.h"
 #include "overlay/achievement_effect.h"
 #include <cassert>
 
@@ -15,6 +15,28 @@ int main()
         {"name":"invalid","unlock_percentage":101},
         {"name":"missing","unlock_percentage":-1}
     ])");
+    const auto values = parse_response(R"({"achievementpercentages":{"achievements":[
+        {"name":"corAL","percent":"1.52"},{"name":"A","percent":0},{"name":"X","percent":true},
+        {"name":"Y","percent":102},{"name":"Z","percent":"20foo"},{},null]}})");
+    assert(values.size() == 2);
+    for (const auto *invalid : {"", "null", "[]", "{}", R"({"achievementpercentages":false})"})
+        assert(parse_response(invalid).empty());
+    const std::string source = R"([{"name":"coral","displayName":{"spanish":"a\"b","english":"X}"},"unlock_percentage": "4.0"},
+        {"name":"A","hidden":0,"icon":"[","progress":[{},[]]}, null, {"name":"unchanged"}])";
+    const auto updated = merge(source, values);
+    assert(updated && *updated == R"([{"name":"coral","displayName":{"spanish":"a\"b","english":"X}"},"unlock_percentage": 1.52},
+        {"name":"A","hidden":0,"icon":"[","progress":[{},[]], "unlock_percentage": 0.0}, null, {"name":"unchanged"}])");
+    assert(!merge(*updated, values) && !merge("not json", values));
+    assert(!merge(source, {{"no-match", 82}}));
+    const auto file = std::filesystem::path("percentages-test.json");
+    assert(!std::filesystem::exists(file));
+    assert(atomic_file::write(file, source, false));
+    assert(update_file(file, values));
+    assert(atomic_file::read(file) == updated);
+    assert(!atomic_file::write(file, "oops", true, &source));
+    assert(!atomic_file::write(file, "oops", false));
+    assert(atomic_file::read(file) == updated);
+    assert(std::filesystem::remove(file));
     Snapshot stats;
     assert(stats.ranked.empty());
     stats.refresh(definitions);

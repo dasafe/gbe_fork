@@ -458,6 +458,7 @@ local common_link_win = {
     "Wldap32"  .. static_postfix,
     "Winmm"    .. static_postfix,
     "Bcrypt"   .. static_postfix,
+    "Crypt32"  .. static_postfix,
     "Dbghelp"  .. static_postfix,
     "ntdll"    .. static_postfix,
     -- gamepad

@@ -20,6 +20,7 @@
 
 #include <limits>
 #include <thread>
+#include <atomic>
 #include "base.h"
 #include "achievement_percentages.h"
 #include <curl/curl.h>
@@ -127,13 +128,18 @@ private:
     std::map<uint64, Steam_User_Stats_Data> received_user_stats_data;
 
     std::thread fetch_thread{};
+    std::atomic_bool cancel_fetch{false};
+    std::atomic_bool fetch_ready{false};
+    std::unordered_map<std::string, double> fetched_percentages;
+    std::vector<SteamAPICall_t> percentage_requests;
     std::thread update_check_thread{};
 
     void load_achievements_db();
     void load_achievements();
     void save_achievements();
-    void save_achievements_db();
-    void fetch_and_update_global_percentages();
+    void fetch_and_update_global_percentages(uint32 appid, std::string path);
+    void apply_fetched_percentages();
+    void complete_percentage_request(SteamAPICall_t call);
     void fetch_and_check_game_update();
 
     int load_ach_icon(nlohmann::json &defined_ach, bool achieved);
