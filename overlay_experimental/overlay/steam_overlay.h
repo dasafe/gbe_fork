@@ -130,6 +130,7 @@ class Steam_Overlay
     class RunEveryRunCB* run_every_runcb;
     class Networking* network;
     class PlaytimeCounter* playtime_counter;
+    PlaytimeSnapshot playtime{};
     class Steam_Overlay_Stats stats;
 
     // friend id, show client window (to chat and accept invite maybe)

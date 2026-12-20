@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 #include "dll/settings.h"
+#include "dll/playtime.h"
 #include "InGameOverlay/ImGui/imgui.h"
 
 
@@ -20,23 +21,12 @@ private:
     FrameLows frame_lows{};
     std::chrono::steady_clock::time_point next_text_refresh{};
     std::string performance_text;
-    bool last_focused = true;
+    unsigned last_focus_change = 0;
     int text_language = -1;
     std::optional<std::chrono::steady_clock::time_point> last_frame_timepoint;
 
     void refresh_performance_text(int current_language);
-    std::chrono::steady_clock::time_point initial_time =
-        std::chrono::steady_clock::now();
-    std::chrono::steady_clock::time_point last_playtime =
-        std::chrono::steady_clock::now();
-    std::chrono::steady_clock::duration total_playtime_paused{0};
-    std::optional<std::chrono::steady_clock::time_point> playtime_pause_start;
-    unsigned active_playtime_hr = 0;
-    unsigned active_playtime_min = 0;
-    unsigned active_playtime_sec = 0;
-
     void update_frametime(const std::chrono::steady_clock::time_point &now);
-    void update_playtime(const std::chrono::steady_clock::time_point &now);
 
 public:
     ImFont *font = nullptr;
@@ -49,7 +39,7 @@ public:
 
     bool show_any_stats() const;
     void reset_samples();
-    void render_stats(int current_language);
+    void render_stats(int current_language, const PlaytimeSnapshot &time);
 };
 
 

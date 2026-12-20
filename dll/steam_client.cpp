@@ -18,27 +18,7 @@
 #include "dll/steam_client.h"
 #include "dll/settings_parser.h"
 #include "dll/dll.h"
-#include <optional>
 
-#if defined(_WIN32)
-#include <windows.h>
-#endif
-
-
-// Returns true if the game window is the currently focused foreground window.
-// On non-Windows platforms, always returns true (no focus-based pausing).
-static bool is_game_focused()
-{
-#if defined(_WIN32)
-    HWND fg = GetForegroundWindow();
-    if (!fg) return false;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    return pid == GetCurrentProcessId();
-#else
-    return true;
-#endif
-}
 
 void Steam_Client::background_thread_proc()
 {
@@ -57,18 +37,7 @@ void Steam_Client::background_thread_proc()
         last_cb_run = (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
-    if (settings_client->record_playtime) {
-        // Only update pause flags when focus state actually changes,
-        // to avoid pointless mutex acquisitions on every tick.
-        static std::optional<bool> last_focused;
-        bool focused = is_game_focused();
-        if (!last_focused.has_value() || *last_focused != focused) {
-            last_focused = focused;
-            playtime_counter->set_pause_total(settings_client->pause_total_when_unfocused && !focused);
-            playtime_counter->set_pause_session(settings_client->pause_session_when_unfocused && !focused);
-        }
-        playtime_counter->tick(); // update playtime counter
-    }
+    if (playtime_counter) playtime_counter->tick();
 }
 
 Steam_Client::Steam_Client()
@@ -127,7 +96,9 @@ Steam_Client::Steam_Client()
 
     // client
     PRINT_DEBUG("init client");
-    playtime_counter = new PlaytimeCounter(local_storage, settings_client->record_playtime);
+    const auto time_path = settings_client->playtime.record_total ?
+        std::filesystem::u8path(local_storage->get_path("")) : std::filesystem::path{};
+    playtime_counter = new PlaytimeCounter(time_path, settings_client->playtime);
     steam_overlay = new Steam_Overlay(settings_client, local_storage, callback_results_client, callbacks_client, run_every_runcb, network, playtime_counter);
 
     steam_user = new Steam_User(settings_client, local_storage, network, callback_results_client, callbacks_client, false);
@@ -212,7 +183,7 @@ Steam_Client::~Steam_Client()
     // destroy everything else in reverse
     // ----------------------------------
 
-    DEL_INST(playtime_counter);
+    if (playtime_counter) playtime_counter->finish();
     DEL_INST(steam_app_ticket);
 
     DEL_INST(steam_gameserver_utils);
@@ -271,6 +242,7 @@ Steam_Client::~Steam_Client()
     DEL_INST(steam_user);
 
     DEL_INST(steam_overlay);
+    DEL_INST(playtime_counter);
 
     DEL_INST(callbacks_server);
     DEL_INST(callback_results_server);

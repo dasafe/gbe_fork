@@ -1239,10 +1239,10 @@ const char translationTotalTimeText[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION
   u8"Всего: %s  Сессия: %s",
 
 	// 22 - Spanish
-  u8"Total: %s  Session: %s",
+  u8"Total: %s  Sesión: %s",
 
 	// 23 - Latin American
-  u8"Total: %s  Session: %s",
+  u8"Total: %s  Sesión: %s",
 
 	// 24 - Swedish
   u8"Total: %s  Session: %s",

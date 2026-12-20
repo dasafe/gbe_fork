@@ -3,27 +3,6 @@
 #include "overlay/steam_overlay_translations.h"
 #include <utility>
 
-#if defined(_WIN32)
-#include <windows.h>
-#endif
-
-
-// Returns true if the game window is the currently focused foreground window.
-// On non-Windows platforms, always returns true (no focus-based pausing).
-static bool is_game_focused()
-{
-#if defined(_WIN32)
-    HWND fg = GetForegroundWindow();
-    if (!fg) return false;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    return pid == GetCurrentProcessId();
-#else
-    return true;
-#endif
-}
-
-
 Steam_Overlay_Stats::Steam_Overlay_Stats(class Settings* settings):
     settings(settings)
 {
@@ -49,53 +28,12 @@ void Steam_Overlay_Stats::reset_samples()
 
 void Steam_Overlay_Stats::update_frametime(const std::chrono::steady_clock::time_point &now)
 {
-    const bool focused = is_game_focused();
-    if (focused != last_focused) {
-        reset_samples();
-        last_focused = focused;
-    }
     if (last_frame_timepoint) {
         const auto delta = std::chrono::duration_cast<std::chrono::nanoseconds>(now - *last_frame_timepoint);
         frame_average.add(delta.count(), settings->overlay_fps_avg_window_ms, settings->overlay_fps_avg_frames);
         if (show_fps_low) frame_lows.add(delta.count());
     }
     last_frame_timepoint = now;
-}
-
-void Steam_Overlay_Stats::update_playtime(const std::chrono::steady_clock::time_point &now)
-{
-    const auto update_duration_sec = std::chrono::duration_cast<std::chrono::seconds>(
-        now - last_playtime
-    ).count();
-    if (update_duration_sec < 1) return;
-
-    // Pause accumulation when the game window loses focus (ALT+TAB)
-    if (!is_game_focused() && settings->pause_session_when_unfocused) {
-        if (!playtime_pause_start.has_value()) {
-            playtime_pause_start = now;
-        }
-        return; // freeze the display values
-    }
-
-    // Accumulate paused duration when focus returns
-    if (playtime_pause_start.has_value()) {
-        total_playtime_paused += now - *playtime_pause_start;
-        playtime_pause_start.reset();
-    }
-
-    last_playtime = now;
-
-    const auto effective_elapsed = (now - initial_time) - total_playtime_paused;
-    const auto time_duration_sec = (unsigned long long)std::chrono::duration_cast<std::chrono::seconds>(
-        effective_elapsed
-    ).count();
-    active_playtime_sec = static_cast<unsigned>(time_duration_sec % 60);
-
-    const auto time_duration_min = time_duration_sec / 60;
-    active_playtime_min = static_cast<unsigned>(time_duration_min % 60);
-
-    const auto time_duration_hr = time_duration_min / 60;
-    active_playtime_hr = static_cast<unsigned>(time_duration_hr % 24);
 }
 
 void Steam_Overlay_Stats::refresh_performance_text(int current_language)
@@ -124,8 +62,12 @@ void Steam_Overlay_Stats::refresh_performance_text(int current_language)
     performance_text = text.str();
 }
 
-void Steam_Overlay_Stats::render_stats(int current_language)
+void Steam_Overlay_Stats::render_stats(int current_language, const PlaytimeSnapshot &time)
 {
+    if (last_focus_change != time.focus_changes) {
+        reset_samples();
+        last_focus_change = time.focus_changes;
+    }
     auto now = std::chrono::steady_clock::now();
     if (show_fps || show_fps_low || show_frametime) {
         update_frametime(now);
@@ -134,9 +76,6 @@ void Steam_Overlay_Stats::render_stats(int current_language)
             next_text_refresh = now + std::chrono::milliseconds(250);
             text_language = current_language;
         }
-    }
-    if (show_playtime) {
-        update_playtime(now);
     }
 
     ImGui::PushFont(font);
@@ -157,23 +96,12 @@ void Steam_Overlay_Stats::render_stats(int current_language)
         settings->overlay_appearance.stats_text_a
     ));
 
-    std::stringstream stats_txt_buff{};
-    stats_txt_buff << performance_text;
+    std::string stats_txt = performance_text;
     if (show_playtime) {
-        if (stats_txt_buff.tellp() > 0) {
-            stats_txt_buff << " | ";
-        }
-        const auto org_fill = stats_txt_buff.fill();
-        stats_txt_buff << translationPlaytimeDisplay[current_language]
-                       << std::setw(2) << std::setfill('0')
-                       << active_playtime_hr << ':'
-                       << std::setw(2) << std::setfill('0')
-                       << active_playtime_min << ':'
-                       << std::setw(2) << std::setfill('0')
-                       << active_playtime_sec
-                       << std::setw(0) << std::setfill(org_fill);
+        if (!stats_txt.empty()) stats_txt += " | ";
+        stats_txt += translationPlaytimeDisplay[current_language];
+        stats_txt += playtime_duration(time.session);
     }
-    const auto stats_txt = stats_txt_buff.str();
 
     // set FPS box width/height based on text size
     const auto msg_box = ImGui::CalcTextSize(

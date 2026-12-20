@@ -415,6 +415,12 @@ static void load_overlay_appearance(class Settings *settings_client, class Setti
                 bool show = (std::stol(value, NULL) != 0);
                 settings_client->overlay_appearance.show_notification_history = show;
                 settings_server->overlay_appearance.show_notification_history = show;
+            } else if (name.compare("Show_Active_Time_In_User_Info") == 0) {
+                const bool enabled = std::stol(value) != 0;
+                settings_client->overlay_appearance.show_active_time = settings_server->overlay_appearance.show_active_time = enabled;
+            } else if (name.compare("Show_Paused_Time_In_User_Info") == 0) {
+                const bool enabled = std::stol(value) != 0;
+                settings_client->overlay_appearance.show_paused_time = settings_server->overlay_appearance.show_paused_time = enabled;
             } else if (name.compare("Show_Playtime_In_User_Info") == 0) {
                 bool show = (std::stol(value, NULL) != 0);
                 settings_client->overlay_appearance.show_playtime_in_user_info = show;
@@ -2004,13 +2010,15 @@ static void parse_stats_features(class Settings *settings_client, class Settings
     settings_client->auto_fetch_achievement_percentages = ini.GetBoolValue("main::stats", "auto_fetch_achievement_percentages", settings_client->auto_fetch_achievement_percentages);
     settings_server->auto_fetch_achievement_percentages = settings_client->auto_fetch_achievement_percentages;
 
-    settings_client->record_playtime = ini.GetBoolValue("main::stats", "record_playtime", settings_client->record_playtime);
-    settings_server->record_playtime = ini.GetBoolValue("main::stats", "record_playtime", settings_server->record_playtime);
-
-    settings_client->pause_total_when_unfocused = ini.GetBoolValue("main::stats", "pause_total_when_unfocused", settings_client->pause_total_when_unfocused);
-    settings_server->pause_total_when_unfocused = ini.GetBoolValue("main::stats", "pause_total_when_unfocused", settings_server->pause_total_when_unfocused);
-    settings_client->pause_session_when_unfocused = ini.GetBoolValue("main::stats", "pause_session_when_unfocused", settings_client->pause_session_when_unfocused);
-    settings_server->pause_session_when_unfocused = ini.GetBoolValue("main::stats", "pause_session_when_unfocused", settings_server->pause_session_when_unfocused);
+    auto &time = settings_client->playtime;
+    time.record_total = ini.GetBoolValue("main::stats", "record_playtime", false);
+    time.pause_total = ini.GetBoolValue("main::stats", "pause_total_when_unfocused", false);
+    time.pause_session = ini.GetBoolValue("main::stats", "pause_session_when_unfocused", false);
+    time.record_last_duration = ini.GetBoolValue("main::stats", "record_last_session_duration", false);
+    time.record_last_date = ini.GetBoolValue("main::stats", "record_last_session_date", false);
+    time.record_count = ini.GetBoolValue("main::stats", "record_session_count", false);
+    time.minimum_minutes = static_cast<unsigned>(std::max(0L, ini.GetLongValue("main::stats", "minimum_session_minutes", 0)));
+    settings_server->playtime = time;
 }
 
 

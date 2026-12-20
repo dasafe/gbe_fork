@@ -20,6 +20,7 @@
 
 #include "base.h"
 #include "vr_config.h"
+#include "playtime.h"
 
 struct IP_PORT;
 
@@ -162,6 +163,8 @@ struct Overlay_Appearance {
     std::string screenshot_datetime_format = "%Y/%m/%d - %H:%M:%S";
     bool show_notification_history = false;
     bool show_playtime_in_user_info = false;
+    bool show_active_time = false;
+    bool show_paused_time = false;
     bool show_achievement_list = false;
     bool unlocked_expanded = true;
     bool locked_expanded = false;
@@ -311,12 +314,7 @@ public:
     int paginated_achievements_icons = 10;
     bool auto_fetch_achievement_percentages = true;
 
-    // whether to record playtime
-    bool record_playtime = false;
-
-    // pause total / session playtime when the game window loses focus (ALT+TAB)
-    bool pause_total_when_unfocused = false;
-    bool pause_session_when_unfocused = false;
+    PlaytimeOptions playtime{};
 
     // bypass to make SetAchievement() always return true, prevent some games from breaking
     bool achievement_bypass = false;

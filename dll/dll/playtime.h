@@ -17,45 +17,72 @@
 
 #pragma once
 
-#include "local_storage.h"
-#include <cstdint>
 #include <chrono>
+#include <cstdint>
+#include <ctime>
+#include <filesystem>
 #include <mutex>
+#include <optional>
 #include <string>
+
+struct PlaytimeOptions {
+    bool record_total = false;
+    bool pause_total = false;
+    bool pause_session = false;
+    bool record_last_duration = false;
+    bool record_last_date = false;
+    bool record_count = false;
+    unsigned minimum_minutes = 0;
+    bool history_enabled() const { return record_last_duration || record_last_date || record_count; }
+};
+
+struct PlaytimeSnapshot {
+    uint64_t total = 0, session = 0, active = 0, paused = 0;
+    uint64_t sessions = 0;
+    std::optional<uint64_t> last_duration;
+    std::optional<std::time_t> last_date;
+    unsigned focus_changes = 0;
+    bool qualifies = false;
+    bool storage_error = false;
+};
 
 class PlaytimeCounter {
 public:
-    explicit PlaytimeCounter(Local_Storage* local_storage, bool record_playtime = false);
+    using Clock = std::chrono::steady_clock;
+    using Time = Clock::time_point;
+    static bool game_focused();
+    PlaytimeCounter(std::filesystem::path folder, PlaytimeOptions options,
+                    bool focused = game_focused(), Time now = Clock::now(),
+                    std::time_t start = std::time(nullptr));
     ~PlaytimeCounter();
 
-    // Tick the playtime counter, call regularly
-    void tick();
-
-    // Force load/save
-    void load();
-    void save();
-
-    // Get current playtime in seconds
-    uint64_t seconds() const;
-    uint64_t session_seconds() const;
-
-    // Pause/resume total or session accumulation (e.g. when game is unfocused)
-    void set_pause_total(bool pause);
-    void set_pause_session(bool pause);
-
-    bool get_record_playtime() const { return record_playtime; }
+    // Render and background threads share the same focus transitions. Only the
+    // background thread checkpoints to disk, even when the overlay is hidden.
+    PlaytimeSnapshot observe(bool focused = game_focused(), Time now = Clock::now());
+    void tick(bool focused = game_focused(), Time now = Clock::now());
+    void finish(Time now = Clock::now());
 
 private:
-    Local_Storage* local_storage{};
-    bool record_playtime = false;
-    const std::string playtime_filename = "playtime.txt";
-    std::chrono::steady_clock::time_point last_tick{};
-    uint64_t playtime_seconds = 0;
-    uint64_t playtime_accumulator_ms = 0; // sub-second accumulation
-    uint64_t session_seconds_accumulated = 0; // session time accumulated per tick
-    bool pause_total = false;
-    bool pause_session = false;
-    mutable std::mutex mutex;
-    bool initialized = false;
-    uint64_t since_save = 0; // seconds since last save
+    PlaytimeOptions options;
+    std::filesystem::path directory;
+    std::time_t started;
+    Time last_tick, last_save;
+    Clock::duration active{}, paused{};
+    bool had_focus;
+    unsigned focus_changes = 0;
+    bool finished = false;
+    std::mutex mutex;
+    std::mutex writer;
+
+    PlaytimeSnapshot previous;
+    std::optional<std::string> total_source, history_source;
+    bool total_writable = true, history_writable = true;
+    bool qualified_saved = false;
+    bool write_error = false;
+
+    void load();
+    void save(const PlaytimeSnapshot &snapshot);
+    PlaytimeSnapshot advance(bool focused, Time now);
 };
+
+std::string playtime_duration(uint64_t seconds);

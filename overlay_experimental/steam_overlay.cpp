@@ -42,6 +42,8 @@
 
 // translation
 #include "overlay/steam_overlay_translations.h"
+#include "overlay/playtime_labels.h"
+static_assert(std::size(playtime_labels) == TRANSLATION_NUMBER_OF_LANGUAGES);
 #include "overlay/vr_translations.h"
 // fonts
 #include "fonts/unifont.hpp"
@@ -413,6 +415,9 @@ void Steam_Overlay::create_fonts()
         font_builder.AddText(translationRefuse[i]);
         font_builder.AddText(translationSend[i]);
         font_builder.AddText(translationUserPlaying[i]);
+        const auto &time = playtime_labels[i];
+        for (auto label : {time.active, time.paused, time.sessions, time.last, time.duration, time.error})
+            font_builder.AddText(label);
         font_builder.AddText(translationTotalTime[i]);
         font_builder.AddText(translationTotalTimeText[i]);
         font_builder.AddText(translationRenderer[i]);
@@ -2080,6 +2085,8 @@ void Steam_Overlay::overlay_render_proc()
     std::lock_guard lock(overlay_mutex);
 
     if (!Ready()) return;
+    if (playtime_counter && (stats.show_any_stats() || settings->playtime.record_total || show_overlay))
+        playtime = playtime_counter->observe();
     apply_achievement_updates();
 
     if (vr_bridge) {
@@ -2259,7 +2266,7 @@ void Steam_Overlay::overlay_render_proc()
     }
 
     if (stats.show_any_stats()) {
-        stats.render_stats(current_language);
+        stats.render_stats(current_language, playtime);
     }
 
     load_next_ach_icon();
@@ -2365,22 +2372,34 @@ void Steam_Overlay::render_main_window()
                 settings->get_local_steam_id().ConvertToUint64(),
                 settings->get_local_game_id().AppID());
 
-            if (settings->record_playtime && playtime_counter && settings->overlay_appearance.show_playtime_in_user_info) {
-                uint64_t session_sec = playtime_counter->session_seconds();
-                unsigned ss = static_cast<unsigned>(session_sec % 60);
-                unsigned mm = static_cast<unsigned>((session_sec / 60) % 60);
-                unsigned hh = static_cast<unsigned>(session_sec / 3600);
-
-                uint64_t total_sec = playtime_counter->seconds();
-                unsigned total_h = static_cast<unsigned>(total_sec / 3600);
-                unsigned total_m = static_cast<unsigned>((total_sec % 3600) / 60);
-
-                char total_buf[32]{};
-                char session_buf[32]{};
-                snprintf(total_buf, sizeof(total_buf), translationTotalTime[current_language], total_h, total_m);
-                snprintf(session_buf, sizeof(session_buf), "%02u:%02u:%02u", hh, mm, ss);
-
-                ImGui::LabelText("##playtime", translationTotalTimeText[current_language], total_buf, session_buf);
+            const auto &time = settings->playtime;
+            const auto &style = settings->overlay_appearance;
+            if (time.record_total && playtime_counter && style.show_playtime_in_user_info) {
+                char total_buf[64]{};
+                std::snprintf(total_buf, sizeof(total_buf), translationTotalTime[current_language],
+                    unsigned(playtime.total / 3600), unsigned((playtime.total % 3600) / 60));
+                ImGui::TextWrapped(translationTotalTimeText[current_language],
+                                   total_buf, playtime_duration(playtime.session).c_str());
+                const auto &labels = playtime_labels[current_language];
+                std::string details;
+                auto append = [&](const char *label, const std::string &value) {
+                    if (!details.empty()) details += "   |   ";
+                    details += label;
+                    details += "  ";
+                    details += value;
+                };
+                if (style.show_active_time) append(labels.active, playtime_duration(playtime.active));
+                if (style.show_paused_time) append(labels.paused, playtime_duration(playtime.paused));
+                if (time.record_count) append(labels.sessions, std::to_string(playtime.sessions));
+                if (!details.empty()) ImGui::TextWrapped("%s", details.c_str());
+                details.clear();
+                if (time.record_last_date)
+                    append(labels.last, playtime.last_date ? achievement_date(*playtime.last_date, "%Y-%m-%d %H:%M") : "--");
+                if (time.record_last_duration)
+                    append(time.record_last_date ? labels.duration : labels.last,
+                           playtime.last_duration ? playtime_duration(*playtime.last_duration) : "--");
+                if (!details.empty()) ImGui::TextWrapped("%s", details.c_str());
+                if (playtime.storage_error) ImGui::TextWrapped("%s", labels.error);
             }
         }
 
