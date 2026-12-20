@@ -49,7 +49,7 @@ struct TestOverlay : IVROverlay_028 {
     float depth = 0, opacity = 1;
     uint32_t last_device = 0;
     HmdMatrix34_t last_matrix{};
-    int scene_uploads = 0;
+    int scene_uploads = 0, panel_uploads = 0;
     int edge_green = 0, glow_alpha = 0;
     int widths = 0;
     float width = 0;
@@ -91,6 +91,7 @@ struct TestOverlay : IVROverlay_028 {
     Error SetOverlayMouseScale(Handle, const HmdVector2_t *) override { return ok; }
     Error SetOverlayRaw(Handle handle, void *pixels, uint32_t w, uint32_t h, uint32_t bpp) override {
         assert(pixels && w && h && bpp == 4);
+        if (handle == 2) ++panel_uploads;
         if (handle == 1) {
             ++scene_uploads;
             toast_height = h;
@@ -284,6 +285,7 @@ static void test_dashboard()
         vr_labels(i).visit([](const std::string &text) { assert(!text.empty()); });
     view.labels = vr_labels(22);
     assert(view.labels.left == u8"Mu\u00f1eca izquierda");
+    assert(view.labels.epic == u8"\u00c9pico" && view.labels.legendary == "Legendario");
     view.selected = 0;
     list[0].description = std::string(1500, 'W') + "END";
     list[0].max_progress = 20;
@@ -531,17 +533,38 @@ static void test_history_and_preview()
     click(760,950); // Test the actual entry, without consuming a queue slot.
     assert(fake.shows == shows+1 && fake.opacity < 1 && !bridge.Busy());
     click(420,60); // Setup
-    click(730,135); // Rare
+    click(730,135); // Epic
     click(170,818);
-    assert(fake.opacity < 1 && !bridge.Busy());
+    assert(fake.edge_green == 215 && fake.opacity < 1 && !bridge.Busy());
+    click(730,135); // Legendary
+    assert(fake.edge_green == 100 && fake.opacity == 1);
+    click(170,818);
+    assert(fake.edge_green == 100 && fake.opacity < 1 && !bridge.Busy());
     click(730,135); // Progress
     click(730,135); // Long
     assert(fake.toast_height > VRToastImage::HEIGHT);
     click(730,135); // Real
     assert(fake.toast_height == VRToastImage::HEIGHT);
+    // The wrist follows the slider while the dashboard keeps its old texture.
+    const auto panels = fake.panel_uploads;
+    const auto previews = fake.shows;
+    click(350,210);
+    assert(fake.width < .1f && fake.panel_uploads == panels);
+    VREvent_Compat_t ev{};
+    ev.event_type = k_VREvent_MouseMove;
+    ev.mouse.x = 800;
+    fake.events.push_back(ev);
+    std::this_thread::sleep_for(std::chrono::milliseconds(115));
+    bridge.Tick();
+    assert(fake.width > .28f && fake.panel_uploads == panels);
+    ev.event_type = k_VREvent_MouseButtonUp;
+    fake.events.push_back(ev);
+    bridge.Tick();
+    assert(fake.panel_uploads == panels + 1 && fake.shows == previews);
     click(600,631);
     click(807,391);
     click(339,437);
+    assert(fake.shows == previews);
     click(400,818);
     const auto saved = bridge.ConsumeSaveRequest();
     assert(saved && saved->angular_size && saved->title_scale > 1.45f && saved->description_scale < .8f);

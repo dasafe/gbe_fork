@@ -510,7 +510,8 @@ bool ComposeVRDashboardSetupImage(const VROverlayConfig &setup, const std::strin
         return true;
     }
     const std::string anchors[] = {t.left,t.right,t.head,t.chest,t.panel};
-    const std::string samples[] = {t.normal,t.rare,t.progress,t.long_text,t.real};
+    const std::string samples[] = {t.normal,t.epic,t.legendary,t.progress,t.long_text,t.real};
+    static_assert(sizeof(samples)/sizeof(samples[0]) == size_t(VRSample::count));
     ui.button(Widget::anchor_cycle, anchors[size_t(setup.anchor)] + "  >", 36,116,456);
     ui.button(Widget::sample, samples[size_t(view.sample)] + "  >", 516,116,472);
     ui.slider(Widget::slider_size,190,t.width,setup.width_m,.08f,.30f,"%.2f m");
@@ -546,7 +547,7 @@ bool ComposeVRDashboardImage(const std::vector<VRDashboardEntry> &entries, const
         const auto &e = entries[view.selected];
         ui.icon(e,40,130,158);
         ui.label(e.achieved ? t.unlocked : t.locked,224,142,450,34,e.achieved ? 0x9fe5bb : 0xb9c7d7);
-        ui.label((e.tier == Rarity::epic ? t.rare+"  " : "")+e.detail,690,142,300,30,
+        ui.label((e.tier == Rarity::legendary ? t.legendary+"  " : e.tier == Rarity::epic ? t.epic+"  " : "")+e.detail,690,142,300,30,
                  e.tier == Rarity::legendary ? 0xff647c : e.tier == Rarity::epic ? 0xffd76c : 0xc3d2e7);
         ui.label(e.date,224,199,745,29,0xb9c7d7);
         if (e.max_progress) {

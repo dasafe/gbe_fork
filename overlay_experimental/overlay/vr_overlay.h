@@ -34,6 +34,7 @@ class VROverlayBridge {
     std::string header;
     std::vector<VRDashHitRect> hits;
     VRDashWidget drag = VRDashWidget::none;
+    int last_slider_x = -1;
     size_t page = 0;
     VRDashView view{};
     std::vector<VRDashboardEntry> history;

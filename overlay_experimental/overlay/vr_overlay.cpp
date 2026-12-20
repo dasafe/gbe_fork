@@ -398,7 +398,7 @@ bool VROverlayBridge::show(VRToastImage &img, Scene kind, uint32_t duration_ms, 
     previous_band = -1;
     if (!apply_anchor() || !valid() ||
         overlay->SetOverlayRaw(scene, img.rgba.data(), img.WIDTH, img.height, 4) ||
-        !valid() || overlay->ShowOverlay(scene)) {
+        !valid() || (visible == Scene::hidden && overlay->ShowOverlay(scene))) {
         hide();
         return false;
     }
@@ -627,9 +627,10 @@ void VROverlayBridge::preview(bool test)
         request.for_progress = !entry->achieved && entry->max_progress;
         request.progress = entry->progress;
         request.max_progress = entry->max_progress;
-    } else if (sample == VRSample::rare) {
-        request.tier = Rarity::epic;
-        request.description = t.rare;
+    } else if (sample == VRSample::epic || sample == VRSample::legendary) {
+        const bool legendary = sample == VRSample::legendary;
+        request.tier = legendary ? Rarity::legendary : Rarity::epic;
+        request.description = legendary ? t.legendary : t.epic;
     } else if (sample == VRSample::progress) {
         request.for_progress = true;
         request.progress = 65;
@@ -688,11 +689,15 @@ void VROverlayBridge::slider(VRDashWidget id, float fraction)
     }
     save_status.clear();
     tab_dirty = true;
+    // Keep tracking and the toast live, but don't replace the entire SteamVR
+    // dashboard texture mid-drag. Commit the panel on release or a short pause.
+    next_compose = Clock::now() + 180ms;
 }
 
 void VROverlayBridge::activate(VRDashWidget id, size_t index)
 {
-    tab_dirty = true;
+    if (id != VRDashWidget::test_toast || !save_status.empty() || view.panel_sample)
+        tab_dirty = true;
     save_status.clear();
     if (view.panel_sample) {
         view.panel_sample.reset();
@@ -720,7 +725,7 @@ void VROverlayBridge::activate(VRDashWidget id, size_t index)
             break;
         case VRDashWidget::check_angular: cfg.angular_size = !cfg.angular_size; break;
         case VRDashWidget::sample:
-            view.sample = static_cast<VRSample>((int(view.sample)+1)%5);
+            view.sample = static_cast<VRSample>((int(view.sample)+1)%int(VRSample::count));
             if (visible == Scene::test) hide();
             refresh_preview = true;
             break;
@@ -757,6 +762,7 @@ void VROverlayBridge::pump_input()
             continue;
         }
         if (ev.event_type == k_VREvent_MouseButtonUp) {
+            if (drag != VRDashWidget::none) next_compose = {};
             drag = VRDashWidget::none;
             continue;
         }
@@ -764,7 +770,11 @@ void VROverlayBridge::pump_input()
         if (!down && (ev.event_type != k_VREvent_MouseMove || drag == VRDashWidget::none)) continue;
         const float x = ev.mouse.x, y = tab_flipped ? ev.mouse.y : VRDashboardImage::HEIGHT - ev.mouse.y;
         if (!std::isfinite(x) || !std::isfinite(y)) continue;
-        if (down) drag = VRDashWidget::none;
+        if (down) {
+            if (drag != VRDashWidget::none) next_compose = {};
+            drag = VRDashWidget::none;
+            last_slider_x = -1;
+        }
         for (const auto &hit : hits) {
             if (down) {
                 if (x < hit.x0 || x >= hit.x1 || y < hit.y0 || y >= hit.y1) continue;
@@ -776,7 +786,11 @@ void VROverlayBridge::pump_input()
                 }
             }
             if (drag == hit.id) {
-                slider(drag, (x - hit.x0) / (hit.x1 - hit.x0));
+                const int pixel = int(std::clamp(x, float(hit.x0), float(hit.x1)));
+                if (pixel != last_slider_x) {
+                    last_slider_x = pixel;
+                    slider(drag, (x - hit.x0) / (hit.x1 - hit.x0));
+                }
                 break;
             }
         }

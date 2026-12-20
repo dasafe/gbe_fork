@@ -78,12 +78,12 @@ struct VRDashboardImage {
 
 // Six laser-selectable cards per page, with a separate paginated detail view.
 inline constexpr size_t VR_PAGE_SIZE = 6;
-enum class VRSample { normal, rare, progress, long_text, real };
+enum class VRSample { normal, epic, legendary, progress, long_text, real, count };
 struct VRControls {
     std::string left = "Left wrist", right = "Right wrist", head = "Head", chest = "Chest", panel = "Panel",
         width = "Width", tilt = "Tilt", duration = "Duration", face = "Face headset", fallback = "Head fallback",
         suppress = "Hide desktop toast", flip = "Flip vertically", title = "Title", description = "Description",
-        smoothing = "Smoothing", angular = "Constant angle", rare = "Rare", normal = "Normal",
+        smoothing = "Smoothing", angular = "Constant angle", epic = "Epic", legendary = "Legendary", normal = "Normal",
         long_text = "Long text", real = "In game", saved = "Saved", failed = "Save failed";
 };
 struct VRLabels : VRControls {
@@ -118,7 +118,8 @@ struct VRLabels : VRControls {
         add(description);
         add(smoothing);
         add(angular);
-        add(rare);
+        add(epic);
+        add(legendary);
         add(normal);
         add(long_text);
         add(real);
