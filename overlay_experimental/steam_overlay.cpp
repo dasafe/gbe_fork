@@ -904,14 +904,15 @@ void Steam_Overlay::show_test_achievement()
     ach.preview = true;
     ach.title = translationTestAchievement[current_language];
     ach.description = "~~~ " + ach.title + " ~~~";
-    // As before, choose a random test type, icon and progress on each click.
-    const bool for_progress = common_helpers::rand_number(3) == 0;
+    // Inclusive draw: 0 = progress, 1-3 = common, 4-6 = epic, 7-9 = legendary.
+    const auto sample = common_helpers::rand_number(9);
+    const bool for_progress = sample == 0;
     ach.achieved = !for_progress;
     if (for_progress) {
         ach.max_progress = 100;
         ach.progress = static_cast<uint32>(50 + common_helpers::rand_number(50));
-    } else if (common_helpers::rand_number(1)) {
-        ach.unlock_percentage = common_helpers::rand_number(1) ? 0.5f : 5.0f;
+    } else {
+        ach.unlock_percentage = sample >= 7 ? 0.5f : sample >= 4 ? 5.0f : 50.0f;
     }
 
     if (!achievements.empty()) {
