@@ -17,8 +17,14 @@ private:
     class Settings* settings{};
     
     FrameAverage frame_average{};
+    FrameLows frame_lows{};
+    std::chrono::steady_clock::time_point next_text_refresh{};
+    std::string performance_text;
+    bool last_focused = true;
+    int text_language = -1;
     std::optional<std::chrono::steady_clock::time_point> last_frame_timepoint;
 
+    void refresh_performance_text(int current_language);
     std::chrono::steady_clock::time_point initial_time =
         std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_playtime =
@@ -35,12 +41,14 @@ private:
 public:
     ImFont *font = nullptr;
     bool show_fps = false;
+    bool show_fps_low = false;
     bool show_frametime = false;
     bool show_playtime = false;
 
     Steam_Overlay_Stats(class Settings* settings);
 
     bool show_any_stats() const;
+    void reset_samples();
     void render_stats(int current_language);
 };
 

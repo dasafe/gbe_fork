@@ -403,6 +403,7 @@ public:
     std::set<uint64_t> auto_send_overlay_invites_friends{};
     bool overlay_always_show_user_info = false;
     bool overlay_always_show_fps = false;
+    bool overlay_always_show_fps_1pct_low = false;
     bool overlay_always_show_frametime = false;
     bool overlay_always_show_playtime = false;
     // keys used to toggle the overlay, default = Shift + Tab

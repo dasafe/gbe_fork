@@ -1751,6 +1751,9 @@ static void parse_overlay_general_config(class Settings *settings_client, class 
     settings_client->overlay_always_show_fps = ini.GetBoolValue("overlay::general", "overlay_always_show_fps", settings_client->overlay_always_show_fps);
     settings_server->overlay_always_show_fps = ini.GetBoolValue("overlay::general", "overlay_always_show_fps", settings_server->overlay_always_show_fps);
     
+    settings_client->overlay_always_show_fps_1pct_low = ini.GetBoolValue("overlay::general", "overlay_always_show_fps_1pct_low", false);
+    settings_server->overlay_always_show_fps_1pct_low = settings_client->overlay_always_show_fps_1pct_low;
+
     settings_client->overlay_always_show_frametime = ini.GetBoolValue("overlay::general", "overlay_always_show_frametime", settings_client->overlay_always_show_frametime);
     settings_server->overlay_always_show_frametime = ini.GetBoolValue("overlay::general", "overlay_always_show_frametime", settings_server->overlay_always_show_frametime);
 

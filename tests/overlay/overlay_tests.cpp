@@ -268,6 +268,20 @@ static void test_inputs_and_timing()
     assert(avg.fps() == 100);
     avg.add(40000000, 500, 1);
     assert(avg.fps() == 25);
+    avg.reset();
+    assert(avg.fps() == 0 && avg.milliseconds() == 0);
+    FrameLows lows;
+    for (int i = 0; i < 99; ++i) lows.add(10000000);
+    assert(lows.fps() == 0);
+    lows.add(40000000);
+    assert(lows.fps() == 25);
+    for (int i = 0; i < 99; ++i) lows.add(10000000);
+    lows.add(60000000);
+    assert(lows.fps() == 20);
+    for (int i = 0; i < 1000; ++i) lows.add(10000000);
+    assert(lows.fps() == 100);
+    lows.reset();
+    assert(lows.fps() == 0);
     for (int i = 0; i < 5; ++i) {
         auto anchor = static_cast<VRToastAnchor>(i);
         assert(parse_vr_anchor(vr_anchor_name(anchor)) == anchor);

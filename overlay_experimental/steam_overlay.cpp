@@ -595,6 +595,7 @@ void Steam_Overlay::overlay_state_hook(bool ready)
     if (!setup_overlay_called) return;
 
     is_ready = ready;
+    stats.reset_samples();
 
     if (ready) {
         // Device reset can invalidate GPU resources after the initial pass.
@@ -2466,7 +2467,13 @@ void Steam_Overlay::render_main_window()
         if (settings->overlay_show_checkbox_fps) {
             ImGui::SameLine();
             if (ImGui::Checkbox(translationFpsCheckbox[current_language], &stats.show_fps)) {
+                stats.reset_samples();
                 allow_renderer_frame_processing(stats.show_fps);
+            }
+            ImGui::SameLine();
+            if (ImGui::Checkbox("1% Low", &stats.show_fps_low)) {
+                stats.reset_samples();
+                allow_renderer_frame_processing(stats.show_fps_low);
             }
         }
         
@@ -2474,6 +2481,7 @@ void Steam_Overlay::render_main_window()
         ImGui::SameLine();
         if (settings->overlay_show_checkbox_frametime) {
             if (ImGui::Checkbox(translationFrametimeCheckbox[current_language], &stats.show_frametime)) {
+                stats.reset_samples();
                 allow_renderer_frame_processing(stats.show_frametime);
             }
         }
@@ -2511,7 +2519,7 @@ void Steam_Overlay::render_main_window()
                         // Format timestamp HH:MM:SS in local timezone
                         const time_t total_sec = std::chrono::duration_cast<std::chrono::seconds>(it->timestamp).count();
                         struct tm local_tm_buf{};
-#ifdef _MSC_VER
+#ifdef _WIN32
                         localtime_s(&local_tm_buf, &total_sec);
 #else
                         localtime_r(&total_sec, &local_tm_buf);
@@ -3497,7 +3505,7 @@ void Steam_Overlay::process_captured_screenshots()
         auto now = std::chrono::system_clock::now();
         auto now_time = std::chrono::system_clock::to_time_t(now);
         struct tm local_tm{};
-#ifdef _MSC_VER
+#ifdef _WIN32
         localtime_s(&local_tm, &now_time);
 #else
         localtime_r(&now_time, &local_tm);
@@ -3933,7 +3941,7 @@ void Steam_Overlay::render_gallery_window()
                             if (src_item.mtime > 0) {
                                 char time_buf[64];
                                 struct tm local_tm{};
-#ifdef _MSC_VER
+#ifdef _WIN32
                                 localtime_s(&local_tm, &src_item.mtime);
 #else
                                 localtime_r(&src_item.mtime, &local_tm);

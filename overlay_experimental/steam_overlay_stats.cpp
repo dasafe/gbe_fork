@@ -28,20 +28,36 @@ Steam_Overlay_Stats::Steam_Overlay_Stats(class Settings* settings):
     settings(settings)
 {
     show_fps = settings->overlay_always_show_fps;
+    show_fps_low = settings->overlay_always_show_fps_1pct_low;
     show_frametime = settings->overlay_always_show_frametime;
     show_playtime = settings->overlay_always_show_playtime;
 }
 
 bool Steam_Overlay_Stats::show_any_stats() const
 {
-    return show_fps || show_frametime || show_playtime;
+    return show_fps || show_fps_low || show_frametime || show_playtime;
+}
+
+void Steam_Overlay_Stats::reset_samples()
+{
+    last_frame_timepoint.reset();
+    frame_average.reset();
+    frame_lows.reset();
+    next_text_refresh = {};
+    performance_text.clear();
 }
 
 void Steam_Overlay_Stats::update_frametime(const std::chrono::steady_clock::time_point &now)
 {
+    const bool focused = is_game_focused();
+    if (focused != last_focused) {
+        reset_samples();
+        last_focused = focused;
+    }
     if (last_frame_timepoint) {
         const auto delta = std::chrono::duration_cast<std::chrono::nanoseconds>(now - *last_frame_timepoint);
         frame_average.add(delta.count(), settings->overlay_fps_avg_window_ms, settings->overlay_fps_avg_frames);
+        if (show_fps_low) frame_lows.add(delta.count());
     }
     last_frame_timepoint = now;
 }
@@ -82,11 +98,42 @@ void Steam_Overlay_Stats::update_playtime(const std::chrono::steady_clock::time_
     active_playtime_hr = static_cast<unsigned>(time_duration_hr % 24);
 }
 
+void Steam_Overlay_Stats::refresh_performance_text(int current_language)
+{
+    std::ostringstream text;
+    auto write_fps = [&](double value) {
+        if (value > 0) text << static_cast<unsigned>(value + 0.5);
+        else text << "--";
+    };
+    if (show_fps) {
+        text << translationFpsDisplay[current_language];
+        write_fps(frame_average.fps());
+    }
+    if (show_fps_low) {
+        if (show_fps) text << " | ";
+        text << "1% Low: ";
+        write_fps(frame_lows.fps());
+    }
+    if (show_frametime) {
+        if (show_fps || show_fps_low) text << " | ";
+        text << translationFrametimeDisplay[current_language];
+        if (frame_average.milliseconds() > 0) text << std::fixed << std::setprecision(2) << frame_average.milliseconds();
+        else text << "--";
+        text << translationFrametimeUnitDisplay[current_language];
+    }
+    performance_text = text.str();
+}
+
 void Steam_Overlay_Stats::render_stats(int current_language)
 {
     auto now = std::chrono::steady_clock::now();
-    if (show_fps || show_frametime) {
+    if (show_fps || show_fps_low || show_frametime) {
         update_frametime(now);
+        if (now >= next_text_refresh || text_language != current_language) {
+            refresh_performance_text(current_language);
+            next_text_refresh = now + std::chrono::milliseconds(250);
+            text_language = current_language;
+        }
     }
     if (show_playtime) {
         update_playtime(now);
@@ -111,22 +158,7 @@ void Steam_Overlay_Stats::render_stats(int current_language)
     ));
 
     std::stringstream stats_txt_buff{};
-    if (show_fps) {
-        stats_txt_buff << translationFpsDisplay[current_language]
-                       << std::left << std::setw(3)
-                       << static_cast<unsigned>(frame_average.fps() + 0.5)
-                       << std::right << std::setw(0);
-    }
-    if (show_frametime) {
-        if (stats_txt_buff.tellp() > 0) {
-            stats_txt_buff << " | ";
-        }
-        stats_txt_buff << translationFrametimeDisplay[current_language]
-                       << std::left << std::setw(4) << std::fixed << std::setprecision(2)
-                       << frame_average.milliseconds()
-                       << std::defaultfloat << std::right << std::setw(0)
-                       << translationFrametimeUnitDisplay[current_language];
-    }
+    stats_txt_buff << performance_text;
     if (show_playtime) {
         if (stats_txt_buff.tellp() > 0) {
             stats_txt_buff << " | ";
