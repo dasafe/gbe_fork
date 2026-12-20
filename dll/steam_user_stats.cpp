@@ -52,14 +52,18 @@ Steam_User_Stats::Steam_User_Stats(Settings *settings, class Networking *network
     load_achievements_db(); // steam_settings/achievements.json
     load_achievements(); // %appdata%/<emu saves folder>/<app id>/achievements.json
 
-    // discard achievements without a "name"
+    // Ignore unusable definitions in memory only.
     auto x = defined_achievements.begin();
     while (x != defined_achievements.end()) {
-        if (!x->contains("name")) {
+        if (!x->contains("name") || !x->at("name").is_string() || x->at("name").get_ref<const std::string &>().empty()) {
             x = defined_achievements.erase(x);
         } else {
             ++x;
         }
+    }
+
+    for (auto it = defined_achievements.begin(); it != defined_achievements.end(); ++it) {
+        achievement_index.emplace(achievement_percentages::key(it->at("name").get<std::string>()), it);
     }
 
     for (auto & it : defined_achievements) {

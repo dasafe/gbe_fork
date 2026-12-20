@@ -404,7 +404,7 @@ bool VROverlayBridge::show(VRToastImage &img, Scene kind, uint32_t duration_ms, 
     }
     visible = kind;
     original.rgba.clear();
-    if (kind != Scene::preview && (img.tier == Rarity::epic || (img.tier == Rarity::legendary && animation_ms))) {
+    if (kind != Scene::preview && animation_ms && img.tier != Rarity::common) {
         original = img;
         const int delay = img.tier == Rarity::legendary ? achievement_effect::delay(int(duration_ms)) : achievement_effect::delay_ms;
         next_shimmer = started + std::chrono::milliseconds(animation_ms) + std::chrono::milliseconds(delay);

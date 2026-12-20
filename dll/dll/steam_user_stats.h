@@ -21,6 +21,7 @@
 #include <limits>
 #include <thread>
 #include "base.h"
+#include "achievement_percentages.h"
 #include <curl/curl.h>
 #include "overlay/steam_overlay.h"
 
@@ -105,6 +106,10 @@ private:
     nlohmann::json defined_achievements{};
     nlohmann::json user_achievements{};
     std::vector<std::string> sorted_achievement_names{};
+    // The top-level definitions are immutable after construction.
+    std::unordered_map<std::string, nlohmann::json::iterator> achievement_index;
+    achievement_percentages::Snapshot global_percentages;
+    int ranked_achievement(size_t index, char *name, uint32 length, float *percentage, bool *achieved);
     size_t last_loaded_ach_icon{};
 
     std::map<std::string, int32> stats_cache_int{};

@@ -123,13 +123,8 @@ int Steam_User_Stats::load_ach_icon(nlohmann::json &defined_ach, bool achieved)
 
 nlohmann::detail::iter_impl<nlohmann::json> Steam_User_Stats::defined_achievements_find(const std::string &key)
 {
-    return std::find_if(
-        defined_achievements.begin(), defined_achievements.end(),
-        [&key](const nlohmann::json& item) {
-            const std::string &name = static_cast<const std::string &>( item.value("name", std::string()) );
-            return common_helpers::str_cmp_insensitive(key, name);
-        }
-    );
+    const auto it = achievement_index.find(achievement_percentages::key(key));
+    return it == achievement_index.end() ? defined_achievements.end() : it->second;
 }
 
 std::string Steam_User_Stats::get_value_for_language(const nlohmann::json &json, std::string_view key, std::string_view language)
@@ -510,15 +505,8 @@ double Steam_User_Stats::GetAchievementUnlockPercentage( const char *pchName )
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (!pchName || !pchName[0]) return -1.0;
 
-    auto it = defined_achievements.end();
-    try {
-        it = defined_achievements_find(pchName);
-    } catch(...) { }
-    if (defined_achievements.end() == it) return -1.0;
-
-    try {
-        return it->value("unlock_percentage", -1.0);
-    } catch(...) { return -1.0; }
+    const auto it = defined_achievements_find(pchName);
+    return it == defined_achievements.end() ? -1.0 : achievement_percentages::read(*it).value_or(-1.0);
 }
 
 
@@ -658,90 +646,48 @@ SteamAPICall_t Steam_User_Stats::RequestGlobalAchievementPercentages()
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
+    global_percentages.refresh(defined_achievements);
     GlobalAchievementPercentagesReady_t data{};
-    data.m_eResult = EResult::k_EResultOK;
+    data.m_eResult = global_percentages.ranked.empty() ? k_EResultFail : k_EResultOK;
     data.m_nGameID = settings->get_local_game_id().ToUint64();
     auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
     return ret;
 }
 
+int Steam_User_Stats::ranked_achievement(size_t index, char *name, uint32 length, float *percentage, bool *achieved)
+{
+    if (!name || !length || index >= global_percentages.ranked.size()) return -1;
+    const auto &[id, value] = global_percentages.ranked[index];
+    name[id.copy(name, length - 1)] = 0;
+    if (percentage) *percentage = value;
+    if (achieved) {
+        *achieved = false;
+        GetAchievement(id.c_str(), achieved);
+    }
+    return static_cast<int>(index);
+}
 
-// Get the info on the most achieved achievement for the game, returns an iterator index you can use to fetch
-// the next most achieved afterwards.  Will return -1 if there is no data on achievement 
-// percentages (ie, you haven't called RequestGlobalAchievementPercentages and waited on the callback).
 int Steam_User_Stats::GetMostAchievedAchievementInfo( char *pchName, uint32 unNameBufLen, float *pflPercent, bool *pbAchieved )
 {
-    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (!pchName) return -1;
-
-    std::string name(GetAchievementName(0));
-    if (name.empty()) return -1;
-
-    if (pchName && unNameBufLen) {
-        memset(pchName, 0, unNameBufLen);
-        name.copy(pchName, unNameBufLen - 1);
-    }
-
-    if (pflPercent) *pflPercent = 90;
-    if (pbAchieved) {
-        bool achieved = false;
-        GetAchievement(name.c_str(), &achieved);
-        *pbAchieved = achieved;
-    }
-
-    return 0;
+    return ranked_achievement(0, pchName, unNameBufLen, pflPercent, pbAchieved);
 }
 
-
-// Get the info on the next most achieved achievement for the game. Call this after GetMostAchievedAchievementInfo or another
-// GetNextMostAchievedAchievementInfo call passing the iterator from the previous call. Returns -1 after the last
-// achievement has been iterated.
 int Steam_User_Stats::GetNextMostAchievedAchievementInfo( int iIteratorPrevious, char *pchName, uint32 unNameBufLen, float *pflPercent, bool *pbAchieved )
 {
-    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (iIteratorPrevious < 0) return -1;
-    
-    unsigned iIteratorCurrent = static_cast<unsigned>(iIteratorPrevious + 1);
-    if (iIteratorCurrent >= defined_achievements.size()) return -1;
-
-    std::string name(GetAchievementName(iIteratorCurrent));
-    if (name.empty()) return -1;
-
-    if (pchName && unNameBufLen) {
-        memset(pchName, 0, unNameBufLen);
-        name.copy(pchName, unNameBufLen - 1);
-    }
-
-    if (pflPercent) {
-        *pflPercent = (float)(90 * (defined_achievements.size() - iIteratorCurrent) / defined_achievements.size());
-    }
-    if (pbAchieved) {
-        bool achieved = false;
-        GetAchievement(name.c_str(), &achieved);
-        *pbAchieved = achieved;
-    }
-
-    return static_cast<int>(iIteratorCurrent);
+    return ranked_achievement(static_cast<size_t>(iIteratorPrevious) + 1, pchName, unNameBufLen, pflPercent, pbAchieved);
 }
 
-
-// Returns the percentage of users who have achieved the specified achievement.
 bool Steam_User_Stats::GetAchievementAchievedPercent( const char *pchName, float *pflPercent )
 {
-    PRINT_DEBUG("'%s'", pchName);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-
-    auto it = defined_achievements_find(pchName);
-    if (defined_achievements.end() == it) return false;
-
-    size_t idx = it - defined_achievements.begin();
-    if (pflPercent) {
-        *pflPercent = (float)(90 * (defined_achievements.size() - idx) / defined_achievements.size());
-    }
-    
+    if (!pchName || !*pchName || !pflPercent) return false;
+    const auto it = global_percentages.by_name.find(achievement_percentages::key(pchName));
+    if (it == global_percentages.by_name.end()) return false;
+    *pflPercent = it->second;
     return true;
 }
 

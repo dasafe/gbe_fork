@@ -1674,7 +1674,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                 }
             }
 
-            if (tier == Rarity::epic) {
+            if (tier == Rarity::epic && slide_ms > 0) {
                 const float shimmer_duration_ms = achievement_effect::sweep_ms;
                 const float shimmer_delay_ms = achievement_effect::delay_ms;
                 const float shimmer_elapsed_ms = static_cast<float>(
@@ -2029,10 +2029,7 @@ void Steam_Overlay::push_vr_dashboard_list()
         if (x.achieved && x.unlock_time)
             e.date = achievement_date(x.unlock_time, settings->overlay_appearance.ach_unlock_datetime_format);
         if (x.unlock_percentage >= 0.0f) {
-            float pct = x.unlock_percentage < 0.1f ? 0.1f : x.unlock_percentage;
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%.1f%%", pct);
-            e.detail = buf;
+            e.detail = achievement_effect::percentage_text(x.unlock_percentage);
             e.tier = achievement_effect::rarity(x.achieved, x.unlock_percentage);
         }
         entries.push_back(std::move(e));
@@ -2684,12 +2681,8 @@ void Steam_Overlay::render_main_window()
                     draw_achievement_title(hidden ? translationHiddenAchievement[current_language] : x.title.c_str(),
                         settings->overlay_appearance.font_ach_title_bold, false);
                     if (x.unlock_percentage >= 0.0f) {
-                        float display_pct = x.unlock_percentage;
-                        if (display_pct < 0.1f) {
-                            display_pct = 0.1f;
-                        }
-                        char pct_buf[32];
-                        snprintf(pct_buf, sizeof(pct_buf), "%.1f%%", display_pct);
+                        const auto percentage = achievement_effect::percentage_text(x.unlock_percentage);
+                        const char *pct_buf = percentage.c_str();
                         ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(pct_buf).x);
                         if (tier != Rarity::common) {
                             const ImU32 color = tier == Rarity::legendary ? achievement_edge(tier, 255) : achievement_glow(tier, 255);

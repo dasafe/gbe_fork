@@ -139,6 +139,10 @@ static void test_achievement_effects()
     assert(rarity(true, 1.01f) == Rarity::epic);
     assert(rarity(true, 10.0f) == Rarity::epic);
     assert(rarity(true, 10.01f) == Rarity::common);
+    assert(percentage_text(-1).empty() && percentage_text(101).empty());
+    assert(percentage_text(0) == "0.0%" && percentage_text(0.04f) == "<0.1%");
+    assert(percentage_text(1) == "1.0%" && percentage_text(1.04f) == "1.04%");
+    assert(percentage_text(10.04f) == "10.04%" && percentage_text(10.001f) == ">10%");
 
     assert(legendary_sweep(449, 6000).strength == 0);
     assert(legendary_sweep(450, 6000).strength == 0);
