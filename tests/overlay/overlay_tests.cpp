@@ -251,6 +251,13 @@ static void test_inputs_and_timing()
     button = {};
     assert(!button.update(true, true));
 
+    const auto now = ControllerButtonState::Clock::now();
+    assert(!button.update(false, false, now));
+    assert(!button.should_poll(now + std::chrono::milliseconds(1999)));
+    assert(button.should_poll(now + std::chrono::seconds(2)));
+    assert(!button.update(true, true, now + std::chrono::seconds(2)));
+    assert(button.should_poll(now + std::chrono::milliseconds(2001)));
+
     FrameAverage avg;
     avg.add(10000000, 500, 0);
     avg.add(30000000, 500, 0);

@@ -20,12 +20,21 @@
 
 #ifdef EMU_OVERLAY
 
+#include <chrono>
+
 // Forget the previous sample on focus loss or disconnect. A held button
 // must first be released before it can generate another rising edge.
 struct ControllerButtonState {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point next_probe{};
+    bool should_poll(Clock::time_point now) const { return now >= next_probe; }
+
     bool sampled = false;
     bool held = false;
-    bool update(bool connected, bool down) {
+    bool update(bool connected, bool down, Clock::time_point now = {}) {
+        // Poll occupied slots every frame. Scanning disconnected XInput slots
+        // is relatively expensive, and is only needed to detect hot-plug.
+        next_probe = connected ? Clock::time_point{} : now + std::chrono::seconds(2);
         const bool pressed = connected && sampled && down && !held;
         sampled = connected;
         held = down;

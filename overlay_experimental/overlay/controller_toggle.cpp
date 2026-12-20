@@ -87,11 +87,13 @@ bool ControllerToggle::Poll()
     auto get_state = reinterpret_cast<XInputGetStateFn>(get_state_fn_);
     const unsigned short mask = ButtonMask();
 
+    const auto now = ControllerButtonState::Clock::now();
     bool rising = false;
     for (DWORD i = 0; i < XI_MAX_COUNT; ++i) {
+        if (!slots_[i].should_poll(now)) continue;
         XINPUT_STATE state{};
         const bool connected = get_state(i, &state) == ERROR_SUCCESS;
-        rising |= slots_[i].update(connected, (state.Gamepad.wButtons & mask) != 0);
+        rising |= slots_[i].update(connected, (state.Gamepad.wButtons & mask) != 0, now);
     }
     return rising;
 #else
