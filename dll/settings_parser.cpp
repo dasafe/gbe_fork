@@ -23,9 +23,11 @@
 #include "dll/settings_parser.h"
 #include "dll/settings_parser_ufs.h"
 #include "dll/base64.h"
+#include <limits>
 
 
 constexpr const static char config_ini_app[]     = "configs.app.ini";
+constexpr const static char config_ini_backup[]  = "configs.backup.ini";
 constexpr const static char config_ini_main[]    = "configs.main.ini";
 constexpr const static char config_ini_overlay[] = "configs.overlay.ini";
 constexpr const static char config_ini_user[]    = "configs.user.ini";
@@ -2098,6 +2100,40 @@ static void parse_old_steam_interfaces()
     }
 }
 
+static void parse_backup_settings(Settings *client, const Local_Storage *storage)
+{
+#if !defined(LOBBY_CONNECT) && !defined(NO_DISK_WRITES)
+    constexpr auto section = "backup::general";
+    if (!ini.GetBoolValue(section, "enable_backups", false)) return;
+
+    auto &options = client->backup;
+    const auto mode = common_helpers::to_lower(ini.GetValue(section, "retention_mode", "overwrite"));
+    if (mode == "rotation") options.mode = save_backup::Mode::rotation;
+    else if (mode == "smart") options.mode = save_backup::Mode::smart;
+    else if (mode != "overwrite") {
+        // A typo must never silently select the most aggressive cleanup policy.
+        PRINT_DEBUG("Unknown backup retention mode '%s', backups disabled", mode.c_str());
+        return;
+    }
+    const auto count = [](const char *name, unsigned fallback, long minimum) {
+        const auto value = ini.GetLongValue("backup::general", name, fallback);
+        return value >= minimum && static_cast<unsigned long>(value) <= (std::numeric_limits<unsigned>::max)()
+            ? static_cast<unsigned>(value) : fallback;
+    };
+    options.max_backups = count("max_backups", options.max_backups, 1);
+    options.keep_daily = count("keep_daily", options.keep_daily, 0);
+    options.keep_weekly = count("keep_weekly", options.keep_weekly, 0);
+    options.keep_monthly = count("keep_monthly", options.keep_monthly, 0);
+    try {
+        options.saves = std::filesystem::absolute(std::filesystem::u8path(storage->get_current_save_directory())).lexically_normal();
+        options.destination = std::filesystem::u8path(ini.GetValue(section, "backup_path", ""));
+        options.enabled = true;
+    } catch (const std::exception &error) {
+        PRINT_DEBUG("Invalid backup path: %s", error.what());
+    }
+#endif
+}
+
 static void load_all_config_settings()
 {
     static std::recursive_mutex ini_mtx{};
@@ -2109,6 +2145,7 @@ static void load_all_config_settings()
 
     constexpr const static char* config_files[] = {
         config_ini_app,
+        config_ini_backup,
         config_ini_main,
         config_ini_overlay,
         config_ini_user,
@@ -2329,7 +2366,8 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
     parse_overlay_hotkeys(settings_client, settings_server);
     load_overlay_appearance(settings_client, settings_server, local_storage);
     parse_steam_game_stats_reports_dir(settings_client, settings_server);
-    parse_cloud_save(&ini, settings_client, settings_server, local_storage);
+    parse_backup_settings(settings_client, local_storage);
+    parse_cloud_save(&ini, settings_client, settings_server, local_storage, steam_settings_path + config_ini_app);
 
     *settings_client_out = settings_client;
     *settings_server_out = settings_server;

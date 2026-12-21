@@ -1248,7 +1248,7 @@ bool Steam_Remote_Storage::BeginFileWriteBatch()
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    
+    if (settings->backups) settings->backups->write_batch(true);
     return true;
 }
 
@@ -1256,7 +1256,7 @@ bool Steam_Remote_Storage::EndFileWriteBatch()
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    
+    if (settings->backups) settings->backups->write_batch(false);
     return true;
 }
 

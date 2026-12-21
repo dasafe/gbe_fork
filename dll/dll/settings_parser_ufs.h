@@ -25,6 +25,6 @@
 
 #include "settings.h"
 
-void parse_cloud_save(CSimpleIniA *ini, class Settings *settings_client, class Settings *settings_server, class Local_Storage *local_storage);
+void parse_cloud_save(CSimpleIniA *ini, class Settings *settings_client, class Settings *settings_server, class Local_Storage *local_storage, const std::string &game_config);
 
 #endif // SETTINGS_PARSER_UFS_INCLUDE_H

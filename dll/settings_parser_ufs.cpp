@@ -248,7 +248,7 @@ static std::filesystem::path factory_default_cloud_dir(CSimpleIniA *ini, class S
 }
 
 // app::cloud_save
-void parse_cloud_save(CSimpleIniA *ini, class Settings *settings_client, class Settings *settings_server, class Local_Storage *local_storage)
+void parse_cloud_save(CSimpleIniA *ini, class Settings *settings_client, class Settings *settings_server, class Local_Storage *local_storage, const std::string &game_config)
 {
 #ifndef LOBBY_CONNECT
     constexpr static bool DEFAULT_CREATE_DEFAULT_DIR = false;
@@ -281,41 +281,56 @@ void parse_cloud_save(CSimpleIniA *ini, class Settings *settings_client, class S
         }
     }
 
-    bool create_specific_dirs = ini->GetBoolValue("app::cloud_save::general", "create_specific_dirs", DEFAULT_CREATE_SPECIFIC_DIRS);
-    if (!create_specific_dirs) return;
+    const auto process_dirs = [&](CSimpleIniA &config, bool for_backup) {
+        std::list<CSimpleIniA::Entry> specific_keys{};
+        if (!config.GetAllKeys(SPECIFIC_INI_KEY, specific_keys)) return;
 
-    std::list<CSimpleIniA::Entry> specific_keys{};
-    if (!ini->GetAllKeys(SPECIFIC_INI_KEY, specific_keys) || specific_keys.empty()) return;
-
-    PRINT_DEBUG("processing all cloud save dirs under [%s]", SPECIFIC_INI_KEY);
-    for (const auto &dir_key : specific_keys) {
-        auto dirname_raw = ini->GetValue(SPECIFIC_INI_KEY, dir_key.pItem, "");
-        if (!dirname_raw || !dirname_raw[0]) continue;
-
-        // parse specific dir
-        std::string dirname = dirname_raw;
-        for (auto &[iden_name, iden_factory] : identifiers_factories) {
-            auto iden_val = iden_factory(ini, settings_client, settings_server, local_storage);
-            if (!iden_val.empty()) {
-                dirname = common_helpers::str_replace_all(dirname, iden_name, iden_val);
+        for (const auto &dir_key : specific_keys) {
+            const std::string raw = config.GetValue(SPECIFIC_INI_KEY, dir_key.pItem, "");
+            if (raw.empty()) continue;
+            std::string dirname = raw;
+            for (auto &[iden_name, iden_factory] : identifiers_factories) {
+                if (common_helpers::str_find(dirname, iden_name) == std::string::npos) continue;
+                auto iden_val = iden_factory(ini, settings_client, settings_server, local_storage);
+                if (!iden_val.empty()) dirname = common_helpers::str_replace_all(dirname, iden_name, iden_val);
+            }
+            if (dirname.find("{::") != std::string::npos) {
+                PRINT_DEBUG("Unresolved cloud save dir '%s', skipping", raw.c_str());
+                continue;
+            }
+            std::filesystem::path path;
+            try {
+                path = std::filesystem::u8path(dirname);
+            } catch (const std::exception &error) {
+                PRINT_DEBUG("Invalid cloud save path: %s", error.what());
+                continue;
+            }
+            if (for_backup) {
+                const auto key = common_helpers::to_lower(dir_key.pItem);
+                if (key.size() <= 3 || key.compare(0, 3, "dir") || key.find_first_not_of("0123456789", 3) != std::string::npos) continue;
+                // Do not turn a bare known-folder token into a backup of all
+                // Documents, AppData, the home folder or the game installation.
+                if (raw.rfind("{::", 0) == 0 && raw.find_first_not_of("/\\.", raw.find("::}") + 3) == std::string::npos) continue;
+                if (!path.is_absolute() || path == path.root_path() ||
+                    std::find(path.begin(), path.end(), "..") != path.end()) continue;
+                settings_client->backup.cloud.emplace(key, path);
+            } else if (std::filesystem::is_directory(path) || std::filesystem::create_directories(path)) {
+                PRINT_DEBUG("Created cloud save dir '%s'", dirname.c_str());
             } else {
-                PRINT_DEBUG("  [?] cannot resolve cloud save identifier '%s'", iden_name.data());
+                PRINT_DEBUG("Failed to create cloud save dir '%s'", dirname.c_str());
             }
         }
-
-        PRINT_DEBUG("  parsed cloud save dir [%s]:\n  '%s'\n  ->\n  '%s'", dir_key.pItem, dirname_raw, dirname.c_str());
-
-        // create specific dir
-        if (common_helpers::str_find(dirname, "{::") == static_cast<size_t>(-1)) {
-            auto dirname_p = std::filesystem::u8path(dirname);
-            if (std::filesystem::is_directory(dirname_p) || std::filesystem::create_directories(dirname_p)) {
-                PRINT_DEBUG("    successfully created cloud save dir");
-            } else {
-                PRINT_DEBUG("    [X] failed to create cloud save dir");
-            }
-        } else {
-            PRINT_DEBUG("    [X] cloud save dir has unprocessed identifiers, skipping");
-        }
+    };
+    if (ini->GetBoolValue("app::cloud_save::general", "create_specific_dirs", DEFAULT_CREATE_SPECIFIC_DIRS)) {
+        process_dirs(*ini, false);
+    }
+    if (settings_client->backup.enabled) {
+        // Use only this game's declared sources. Creation settings and global
+        // directory defaults must not cause unrelated saves to be collected.
+        CSimpleIniA game{};
+        game.SetUnicode();
+        std::ifstream file(std::filesystem::u8path(game_config), std::ios::binary);
+        if (file && game.LoadData(file) == SI_OK) process_dirs(game, true);
     }
 #endif // LOBBY_CONNECT
 }

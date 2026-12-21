@@ -120,6 +120,7 @@ private:
     constexpr const static auto max_stall_ms = std::chrono::milliseconds(300);
 
     common_helpers::KillableWorker *background_thread{};
+    common_helpers::KillableWorker *backup_thread{};
     void background_thread_proc();
 
     std::map<CCallbackBase *, CCallBackWrapper> old_callbacks_map;

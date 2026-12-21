@@ -21,6 +21,7 @@
 #include "base.h"
 #include "vr_config.h"
 #include "playtime.h"
+#include "save_backup.h"
 
 struct IP_PORT;
 
@@ -315,6 +316,8 @@ public:
     bool auto_fetch_achievement_percentages = false;
 
     PlaytimeOptions playtime{};
+    save_backup::Options backup{};
+    save_backup::Manager *backups{}; // owned by Steam_Client
 
     // bypass to make SetAchievement() always return true, prevent some games from breaking
     bool achievement_bypass = false;

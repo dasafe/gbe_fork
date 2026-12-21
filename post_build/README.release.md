@@ -34,6 +34,7 @@ When you use the emu at least once, some default configurations are saved inside
 * `configs.user.ini`: configurations specific to the user
 * `configs.app.ini`: configurations specific to the game/app
 * `configs.overlay.ini`: configurations of the overlay
+* `configs.backup.ini` controls optional local save backups
 
 ---
 
@@ -54,6 +55,44 @@ You can override the name of the base folder `GSE Saves` to whatever you want pe
 Check the example file in `steam_settings.EXAMPLE\configs.EXAMPLE.ini`.  
 
 Any configurations inside your `steam_settings` folder will always override the global configurations.  
+
+---
+
+## Save backups
+
+Copy `steam_settings.EXAMPLE/configs.backup.EXAMPLE.ini` to `settings/configs.backup.ini`
+in your GSE saves folder, or to `steam_settings/configs.backup.ini` for one game.
+Set `enable_backups=1` under `[backup::general]`. Backups are off by default.
+
+After client login, the first frame processed by the overlay requests one
+automatic backup. You do not need to open the menu. If no frame arrives,
+a client still active after ten seconds triggers it instead. Loading the
+library alone or starting a dedicated server does not trigger a backup.
+Use **Back up saves** in the desktop overlay for additional manual copies.
+The button copies files already on disk. Save in the game first.
+
+By default, each copy is stored in
+`Backup/<AppID>/YYYY-MM-DD_HH-MM-SS_mmm` under the active GSE saves folder.
+To use another location, set `backup_path` to an absolute directory outside
+the save folders. Each snapshot contains the following data when available.
+
+* `GSE/` contains the game's AppID directory, including Remote Storage, achievements and stats.
+* `Cloud/dir1/`, `Cloud/dir2/` and so on contain existing local directories from
+  `[app::cloud_save::win]` or `[app::cloud_save::linux]` in the game's
+  `steam_settings/configs.app.ini`. The backup does not create missing sources,
+  follow links or contact a cloud service. It does not need `create_specific_dirs=1`.
+* `manifest.json` records the source paths and which game the snapshot belongs to.
+
+The default `overwrite` mode keeps one automatic backup. Choose `rotation` to
+keep the latest `max_backups`, or `smart` to also keep one per distinct day,
+week and month using the counts in the example. Manual copies always end in
+`_manual` and never count towards these limits. An older copy covering a
+currently missing source is retained until that source is included again.
+
+The emulator stages the copy next to the destination and checks file contents
+and the source file list before publishing it. A failed or empty copy never
+triggers cleanup. A game can still change its own files outside the emulator,
+so these checks cannot guarantee a consistent in-game state.
 
 ---
 

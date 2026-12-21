@@ -2084,6 +2084,7 @@ void Steam_Overlay::overlay_render_proc()
     std::lock_guard lock(overlay_mutex);
 
     if (!Ready()) return;
+    if (settings->backups) settings->backups->frame();
     if (playtime_counter && (stats.show_any_stats() || settings->playtime.record_total || show_overlay))
         playtime = playtime_counter->observe();
     apply_achievement_updates();
@@ -2395,6 +2396,36 @@ void Steam_Overlay::render_main_window()
         
         ImGui::Spacing();
         ImGui::Spacing();
+
+        if (auto *backups = settings->backups) {
+            using Status = save_backup::Status;
+            const bool es = current_language == 22 || current_language == 23;
+            auto status = backups->status();
+            ImGui::BeginDisabled(status == Status::running || status == Status::waiting);
+            if (ImGui::Button(es ? "Crear copia de seguridad" : "Back up saves")) {
+                backups->request_manual();
+                status = backups->status();
+            }
+            ImGui::EndDisabled();
+            const char *message = nullptr;
+            switch (status) {
+            case Status::waiting: message = es ? "Copia pendiente" : "Backup queued"; break;
+            case Status::running: message = es ? "Guardando copia..." : "Backing up..."; break;
+            case Status::saved: message = es ? "Copia guardada" : "Backup saved"; break;
+            case Status::empty: message = es ? "No hay archivos para copiar" : "No files to back up"; break;
+            case Status::failed: message = es ? "No se pudo guardar la copia" : "Backup failed"; break;
+            case Status::cleanup_failed:
+                message = es ? "Copia guardada. No se pudieron limpiar las anteriores."
+                             : "Backup saved. Could not clean up previous backups.";
+                break;
+            default: break;
+            }
+            if (message) {
+                ImGui::SameLine();
+                ImGui::TextWrapped("%s", message);
+            }
+            ImGui::Spacing();
+        }
 
         // --- Notification history panel ---
         if (show_notification_history) {

@@ -99,6 +99,13 @@ Steam_Client::Steam_Client()
     const auto time_path = settings_client->playtime.record_total ?
         std::filesystem::u8path(local_storage->get_path("")) : std::filesystem::path{};
     playtime_counter = new PlaytimeCounter(time_path, settings_client->playtime);
+    if (settings_client->backup.enabled) {
+        static save_backup::LaunchHistory backups_this_run;
+        settings_client->backups = new save_backup::Manager(settings_client->backup, &backups_this_run);
+        backup_thread = new common_helpers::KillableWorker(
+            [backups = settings_client->backups](void *) { backups->tick(); return false; },
+            std::chrono::milliseconds(0), std::chrono::milliseconds(250));
+    }
     steam_screenshots = new Steam_Screenshots(local_storage, callbacks_client, run_every_runcb);
     steam_overlay = new Steam_Overlay(settings_client, local_storage, callback_results_client, callbacks_client,
                                      run_every_runcb, network, playtime_counter, steam_screenshots);
@@ -179,6 +186,7 @@ Steam_Client::~Steam_Client()
 
     // background thread first to avoid unwanted racing
     DEL_INST(background_thread);
+    DEL_INST(backup_thread);
 
     // ----------------------------------
     // destroy everything else in reverse
@@ -242,6 +250,7 @@ Steam_Client::~Steam_Client()
     DEL_INST(steam_user);
 
     DEL_INST(steam_overlay);
+    DEL_INST(settings_client->backups);
     DEL_INST(steam_screenshots);
     DEL_INST(playtime_counter);
 
@@ -261,6 +270,10 @@ void Steam_Client::userLogIn()
     callback_results_client->clear();
     network->addListenId(settings_client->get_local_steam_id());
     user_logged_in = true;
+    if (settings_client->backups) {
+        settings_client->backups->session(settings_client->get_local_game_id().AppID());
+        backup_thread->start();
+    }
 }
 
 void Steam_Client::serverInit()
@@ -289,6 +302,7 @@ void Steam_Client::clientShutdown()
 {
     callback_results_client->clear();
     user_logged_in = false;
+    if (settings_client->backups) settings_client->backups->session(0);
 }
 
 void Steam_Client::setAppID(uint32 appid)
@@ -298,6 +312,7 @@ void Steam_Client::setAppID(uint32 appid)
         settings_client->set_game_id(CGameID(appid));
         settings_server->set_game_id(CGameID(appid));
         local_storage->setAppId(appid);
+        if (user_logged_in && settings_client->backups) settings_client->backups->session(appid);
         network->setAppID(appid);
 
         std::string appid_str(std::to_string(appid));

@@ -31,11 +31,17 @@ system clipboard.
 
 | Test under `tests/overlay/` | Additional sources | What it checks |
 | --- | --- | --- |
+| `storage_tests.cpp` | `dll/local_storage.cpp` and `helpers/common_helpers.cpp` | Atomic replacements, locked files, JSON serialization failures and temporary files |
+| `backup_tests.cpp` | `dll/save_backup.cpp` | Session triggers, write batches, local and Cloud data, manual copies, retention and failures |
 | `percentage_tests.cpp` | None | Validation, ordering, rarity boundaries, preserving unrelated JSON and refusing stale writes |
 | `playtime_tests.cpp` | `dll/playtime.cpp` | Focus transitions, long sessions, the exact 10-minute threshold and recovery from bad files |
 | `screenshot_tests.cpp` | `dll/screenshot_library.cpp` and `dll/screenshot_format.cpp` | Pixel layouts, HDR, row stride, queue priority, crop size and colliding filenames |
 | `gallery_tests.cpp` | `dll/screenshot_library.cpp` and `overlay_experimental/overlay/screenshot_gallery.cpp` | Delayed textures, shared previews, sorting, favorites, pin restoration and confirmed deletion |
 | `screenshot_api_tests.cpp` | `dll/screenshot_library.cpp` and `dll/steam_screenshots.cpp` | Hook routing, callbacks, lifetime of imported files, VR pairs and metadata |
+
+The storage test uses the same release headers and generated protocol headers as
+the API test. On Windows also link shell32 and shlwapi. Its small filesystem
+adapters replace the emulator's global path helpers for this test only.
 
 The format and gallery tests require `EMU_OVERLAY` and the include directory
 containing `InGameOverlay/RendererHook.h`. For the API test use the emulator's
