@@ -2412,6 +2412,7 @@ void Steam_Overlay::render_main_window()
             case Status::waiting: message = es ? "Copia pendiente" : "Backup queued"; break;
             case Status::running: message = es ? "Guardando copia..." : "Backing up..."; break;
             case Status::saved: message = es ? "Copia guardada" : "Backup saved"; break;
+            case Status::unchanged: message = es ? "Sin cambios desde la última copia automática" : "No changes since the last automatic backup"; break;
             case Status::empty: message = es ? "No hay archivos para copiar" : "No files to back up"; break;
             case Status::failed: message = es ? "No se pudo guardar la copia" : "Backup failed"; break;
             case Status::cleanup_failed:

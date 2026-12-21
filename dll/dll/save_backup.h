@@ -39,7 +39,7 @@ struct Options {
     unsigned keep_daily = 7, keep_weekly = 4, keep_monthly = 3;
 };
 
-enum class Status { idle, waiting, running, saved, empty, failed, cleanup_failed };
+enum class Status { idle, waiting, running, saved, unchanged, empty, failed, cleanup_failed };
 
 // Shared by successive client instances in the same game process. Only the
 // single backup worker accesses this set, including across API restarts.

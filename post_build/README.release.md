@@ -68,7 +68,16 @@ After client login, the first frame processed by the overlay requests one
 automatic backup. You do not need to open the menu. If no frame arrives,
 a client still active after ten seconds triggers it instead. Loading the
 library alone or starting a dedicated server does not trigger a backup.
+Automatic backups only run when local Cloud files, GSE `remote/`, `stats/`
+or `achievements.json` have changed since the latest automatic backup.
+New, deleted and renamed files count. If only a timestamp differs, the
+emulator checks the bytes. A file with unchanged size and write time is
+assumed unchanged. Playtime, screenshots and other secondary GSE data are
+still included in a full copy but cannot trigger one on their own.
+Skipping an unchanged snapshot leaves all retention slots intact.
+
 Use **Back up saves** in the desktop overlay for additional manual copies.
+Manual copies bypass this comparison and never become the automatic baseline.
 The button copies files already on disk. Save in the game first.
 
 By default, each copy is stored in
@@ -81,7 +90,9 @@ the save folders. Each snapshot contains the following data when available.
   `[app::cloud_save::win]` or `[app::cloud_save::linux]` in the game's
   `steam_settings/configs.app.ini`. The backup does not create missing sources,
   follow links or contact a cloud service. It does not need `create_specific_dirs=1`.
-* `manifest.json` records the source paths and which game the snapshot belongs to.
+* `manifest.json` records the source paths and the AppID. Automatic copies also
+  index progress file sizes and write times. For older or very large snapshots
+  the emulator reads this metadata directly from the saved files.
 
 The default `overwrite` mode keeps one automatic backup. Choose `rotation` to
 keep the latest `max_backups`, or `smart` to also keep one per distinct day,

@@ -26,6 +26,7 @@
 #include <fstream>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -41,6 +42,7 @@ using namespace std::chrono;
 using Json = nlohmann::json;
 using Sources = std::map<std::string, fs::path>;
 constexpr auto manifest = "manifest.json";
+constexpr auto max_manifest_size = 1024 * 1024;
 constexpr auto format = "gse-save-backup-v1";
 
 // Serialize publication and pruning across simultaneous instances. An OS lock
@@ -124,21 +126,83 @@ Sources resolve_sources(const Options &options, const std::string &id, const fs:
 }
 
 struct File {
+    std::string source_key;
     fs::path source;
     uintmax_t size;
-    fs::file_time_type modified;
+    int64_t modified;
     bool operator==(const File &other) const {
-        return source == other.source && size == other.size && modified == other.modified;
+        return source_key == other.source_key && source == other.source &&
+               size == other.size && modified == other.modified;
     }
 };
 using Files = std::map<fs::path, File>;
 
-Files inventory(const Sources &sources)
+// Only game progress triggers an automatic copy. A published snapshot still
+// contains the full AppID directory, including screenshots and playtime.
+bool tracks_progress(const fs::path &relative)
+{
+    auto part = relative.begin();
+    if (*part == "Cloud") return true;
+    if (*part != "GSE" || ++part == relative.end()) return false;
+    return *part == "remote" || *part == "stats" || *part == "achievements.json";
+}
+
+#ifdef _WIN32
+// WIN32_FIND_DATA already contains the size, write time and reparse flag.
+// Querying each file again can dominate the cost of an unchanged launch.
+void list_files(Files &files, const std::string &key, const fs::path &root, bool progress_only)
+{
+    std::vector<fs::path> pending{root};
+    const auto prefix = fs::u8path(key);
+    while (!pending.empty()) {
+        auto dir = std::move(pending.back());
+        pending.pop_back();
+        WIN32_FIND_DATAW data{};
+        const HANDLE handle = FindFirstFileW((dir / L"*").c_str(), &data);
+        if (handle == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_NOT_FOUND) continue;
+            throw std::runtime_error("Cannot list save directory");
+        }
+        struct CloseSearch {
+            HANDLE handle;
+            ~CloseSearch() { FindClose(handle); }
+        } close{handle};
+        do {
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            const std::wstring_view name(data.cFileName);
+            if (name == L"." || name == L"..") continue;
+            const auto path = dir / data.cFileName;
+            const auto relative = prefix / path.lexically_relative(root);
+            if (progress_only && !tracks_progress(relative)) continue;
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                pending.push_back(path);
+                continue;
+            }
+            if (key == "GSE" && atomic_file::is_temporary(path)) continue;
+            const auto size = (uint64_t(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+            const auto &time = data.ftLastWriteTime;
+            const auto modified = (uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+            files.emplace(relative, File{key, path, size, static_cast<int64_t>(modified)});
+        } while (FindNextFileW(handle, &data));
+        if (GetLastError() != ERROR_NO_MORE_FILES) throw std::runtime_error("Incomplete save directory listing");
+    }
+}
+#endif
+
+Files inventory(const Sources &sources, bool progress_only = false)
 {
     Files files;
     for (const auto &[key, root] : sources) {
+#ifdef _WIN32
+        list_files(files, key, root, progress_only);
+#else
         for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator{}; ++it) {
             const auto &entry = *it;
+            if (progress_only && key == "GSE" && it.depth() == 0 &&
+                !tracks_progress(fs::path("GSE") / entry.path().filename())) {
+                it.disable_recursion_pending();
+                continue;
+            }
             if (link_or_junction(entry.path())) {
                 it.disable_recursion_pending();
                 continue;
@@ -146,8 +210,10 @@ Files inventory(const Sources &sources)
             if (!entry.is_regular_file()) continue;
             if (key == "GSE" && atomic_file::is_temporary(entry.path())) continue;
             const auto relative = fs::u8path(key) / entry.path().lexically_relative(root);
-            files.emplace(relative, File{entry.path(), entry.file_size(), entry.last_write_time()});
+            const auto modified = entry.last_write_time().time_since_epoch().count();
+            files.emplace(relative, File{key, entry.path(), entry.file_size(), static_cast<int64_t>(modified)});
         }
+#endif
     }
     return files;
 }
@@ -178,13 +244,29 @@ public:
     SaveReader &operator=(const SaveReader &) = delete;
 };
 
+bool same_contents(const File &file, const fs::path &dest)
+{
+    std::array<char, 32768> data, check;
+    SaveReader current(file.source);
+    std::ifstream written(dest, std::ios::binary);
+    if (!current.valid() || !written) return false;
+    uintmax_t left = file.size;
+    while (left) {
+        const auto n = static_cast<size_t>((std::min)(left, uintmax_t(data.size())));
+        if (!current.read(data.data(), n) || !written.read(check.data(), n) ||
+            !std::equal(data.begin(), data.begin() + n, check.begin())) return false;
+        left -= n;
+    }
+    return true;
+}
+
 // Do not inherit read-only attributes from the source. Check close errors
 // (including a full volume) and compare against a fresh handle to the save.
 bool copy_verified(const File &file, const fs::path &dest)
 {
     fs::create_directories(dest.parent_path());
-    std::array<char, 32768> data, check;
     {
+        std::array<char, 32768> data;
         SaveReader in(file.source);
         std::ofstream out(dest, std::ios::binary | std::ios::trunc);
         if (!in.valid() || !out) return false;
@@ -197,18 +279,8 @@ bool copy_verified(const File &file, const fs::path &dest)
         out.close();
         if (!out || fs::file_size(dest) != file.size) return false;
     }
-    SaveReader current(file.source);
-    std::ifstream written(dest, std::ios::binary);
-    if (!current.valid() || !written) return false;
-    uintmax_t left = file.size;
-    while (left) {
-        const auto n = static_cast<size_t>((std::min)(left, uintmax_t(data.size())));
-        if (!current.read(data.data(), n) || !written.read(check.data(), n) ||
-            !std::equal(data.begin(), data.begin() + n, check.begin())) return false;
-        left -= n;
-    }
-    written.close();
-    fs::last_write_time(dest, file.modified);
+    if (!same_contents(file, dest)) return false;
+    fs::last_write_time(dest, fs::last_write_time(file.source));
     return true;
 }
 
@@ -251,6 +323,94 @@ bool remove_snapshot(const fs::path &path)
     return !ec;
 }
 
+Json read_manifest(const fs::path &path, uint32_t app_id)
+{
+    const auto info = path / manifest;
+    if (!fs::is_regular_file(info) || link_or_junction(info) || fs::file_size(info) > max_manifest_size) return {};
+    const auto bytes = atomic_file::read(info);
+    if (!bytes) return {};
+    auto meta = Json::parse(*bytes, nullptr, false);
+    if (!meta.is_object() || !meta.contains("format") || meta["format"] != format ||
+        !meta.contains("app_id") || meta["app_id"] != app_id ||
+        !meta.contains("manual") || !meta["manual"].is_boolean() ||
+        !meta.contains("folder") || !meta.contains("created_ms") || !meta["created_ms"].is_number_unsigned()) return {};
+    const auto created = meta["created_ms"].get<int64_t>();
+    if (created <= 0 || meta["folder"] != folder_name(created, meta["manual"].get<bool>())) return {};
+    return meta;
+}
+
+Json progress_index(const Files &files)
+{
+    auto index = Json::object();
+    for (const auto &[relative, file] : files) {
+        if (tracks_progress(relative)) {
+            index[relative.generic_u8string()] = {{"size", file.size}, {"mtime", file.modified}};
+        }
+    }
+    return index;
+}
+
+// Inspect the saved data in bulk to catch missing or truncated files.
+// This also supplies original write times for snapshots without an index.
+Files saved_progress(const fs::path &folder)
+{
+    Sources saved;
+    for (const auto *key : {"GSE", "Cloud"}) {
+        const auto root = folder / key;
+        if (fs::is_directory(root) && !link_or_junction(root)) saved.emplace(key, root);
+    }
+    return inventory(saved, true);
+}
+
+bool unchanged(const fs::path &target, uint32_t app_id, const Sources &sources, const Files &progress)
+{
+    // Date-prefixed folder names sort newest first. Only inspect manifests
+    // until the most recent valid automatic snapshot has been found.
+    std::vector<fs::path> candidates;
+    for (const auto &entry : fs::directory_iterator(target)) {
+        const auto &path = entry.path();
+        if (path.filename().u8string().size() == 23 && entry.is_directory() && !link_or_junction(path))
+            candidates.push_back(path);
+    }
+    std::sort(candidates.rbegin(), candidates.rend());
+    for (const auto &folder : candidates) {
+        auto meta = read_manifest(folder, app_id);
+        if (meta.is_null() || meta["manual"] != false || meta["folder"] != folder.filename().u8string() ||
+            !meta.contains("sources") || !meta["sources"].is_object() || meta["sources"].empty()) continue;
+        const auto index = meta.find("progress");
+        if (index != meta.end() && (!index->is_object() || index->size() != progress.size())) return false;
+        const auto saved = saved_progress(folder);
+        if (saved.size() != progress.size()) return false;
+        // Check the whole file set first. A later addition, rename or size
+        // change can spare us reading a large, re-timestamped save.
+        std::vector<const Files::value_type *> touched;
+        std::string last_source;
+        for (const auto &entry : progress) {
+            const auto &[relative, file] = entry;
+            if (last_source != file.source_key) {
+                last_source = file.source_key;
+                if (!meta["sources"].contains(last_source) ||
+                    meta["sources"][last_source] != sources.at(last_source).u8string()) return false;
+            }
+            const auto copy = saved.find(relative);
+            if (copy == saved.end() || copy->second.size != file.size) return false;
+            auto modified = copy->second.modified;
+            if (index != meta.end()) {
+                const auto old = index->find(relative.generic_u8string());
+                if (old == index->end() || !old->contains("size") || (*old)["size"] != file.size ||
+                    !old->contains("mtime") || !(*old)["mtime"].is_number_integer()) return false;
+                modified = (*old)["mtime"].get<int64_t>();
+            }
+            if (modified != file.modified) touched.push_back(&entry);
+        }
+        for (const auto *entry : touched) {
+            if (!same_contents(entry->second, folder / entry->first)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 // A date-like folder alone never authorizes removal. Ignore manual backups,
 // foreign folders and any generation containing a source now unavailable.
 std::vector<Snapshot> previous_backups(const fs::path &target, uint32_t app_id, const Json &sources)
@@ -261,18 +421,10 @@ std::vector<Snapshot> previous_backups(const fs::path &target, uint32_t app_id, 
         const auto name = path.filename().u8string();
         const bool partial = name.rfind(".partial-", 0) == 0;
         if ((!partial && name.size() != 23) || !entry.is_directory() || link_or_junction(path)) continue;
-        const auto info = path / manifest;
-        if (!fs::is_regular_file(info) || link_or_junction(info) || fs::file_size(info) > 1024 * 1024) continue;
-        const auto bytes = atomic_file::read(info);
-        if (!bytes) continue;
-        const auto meta = Json::parse(*bytes, nullptr, false);
-        if (!meta.is_object() || !meta.contains("format") || meta["format"] != format ||
-            !meta.contains("app_id") || meta["app_id"] != app_id ||
-            !meta.contains("manual") || !meta["manual"].is_boolean() ||
-            !meta.contains("folder") || !meta.contains("created_ms") || !meta["created_ms"].is_number_unsigned()) continue;
+        const auto meta = read_manifest(path, app_id);
+        if (meta.is_null()) continue;
         const auto created = meta["created_ms"].get<int64_t>();
         const auto manual = meta["manual"].get<bool>();
-        if (created <= 0 || meta["folder"] != folder_name(created, manual)) continue;
         if (partial) {
             // The exclusive directory lock proves that this is not in use.
             // Reclaim only staging directories we marked before copying.
@@ -331,13 +483,28 @@ Status snapshot(const Options &options, uint32_t app_id, bool manual, int64_t cr
     if (!app_id || !options.saves.is_absolute() || !base.is_absolute()) return Status::failed;
     const auto target = base / id;
     const auto sources = resolve_sources(options, id, target);
-    const auto files = inventory(sources);
+    auto files = inventory(sources, !manual);
     if (files.empty()) return Status::empty;
 
     fs::create_directories(target);
     if (link_or_junction(target)) return Status::failed;
     DirectoryLock lock(target);
     if (!lock.locked()) return Status::failed;
+
+    if (!manual) {
+        if (unchanged(target, app_id, sources, files)) {
+            if (sequence != batch.load()) return Status::waiting;
+            return Status::unchanged;
+        }
+        auto full = inventory(sources);
+        // A game may write while we are comparing. Retry rather than
+        // publishing a different generation, especially an auxiliary-only one.
+        for (const auto &[relative, file] : files) {
+            const auto found = full.find(relative);
+            if (found == full.end() || !(found->second == file)) return Status::failed;
+        }
+        files = std::move(full);
+    }
 
     fs::path final_path, staging;
     for (;;) {
@@ -366,7 +533,14 @@ Status snapshot(const Options &options, uint32_t app_id, bool manual, int64_t cr
     }
     info["sources"] = paths;
     info["files"] = files.size();
-    if (!atomic_file::write(staging / manifest, info.dump(2))) return Status::failed;
+    if (!manual) info["progress"] = progress_index(files);
+    auto contents = info.dump(2);
+    // Keep large snapshots readable under the existing manifest size limit.
+    if (contents.size() > max_manifest_size) {
+        info.erase("progress");
+        contents = info.dump(2);
+    }
+    if (!atomic_file::write(staging / manifest, contents)) return Status::failed;
     // A save can span several files. Recheck the whole set, including files
     // created, deleted or renamed after the first directory walk.
     if (resolve_sources(options, id, target) != sources || inventory(sources) != files) return Status::failed;
@@ -450,7 +624,9 @@ void Manager::tick(Clock::time_point now, system_clock::time_point timestamp)
         manual_pending = manual && app_id == id;
     } else if (!manual) {
         automatic_started = true;
-        if (history && (result == Status::saved || result == Status::cleanup_failed)) history->insert(id);
+        if (history && (result == Status::saved || result == Status::unchanged || result == Status::cleanup_failed)) {
+            history->insert(id);
+        }
     }
     state = result;
 }

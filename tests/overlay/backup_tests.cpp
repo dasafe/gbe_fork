@@ -17,6 +17,7 @@
 
 #include "dll/save_backup.h"
 #include "common_helpers/atomic_file.hpp"
+#include "json/json.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -182,14 +183,148 @@ void triggers_and_sources(const fs::path &root)
 
     options.mode = Mode::rotation;
     options.max_backups = 2;
-    for (int i = 6; i <= 8; ++i) assert(automatic(options, t + hours(i)) == Status::saved);
+    for (int i = 6; i <= 8; ++i) {
+        write_file(source / "stats" / "count", std::to_string(i));
+        assert(automatic(options, t + hours(i)) == Status::saved);
+    }
     assert(backups(target).size() == 2 && backups(target, true) == manual);
     assert(backups(target).front().filename().u8string() == "2025-12-01_19-00-00_000");
     options.mode = Mode::smart;
     options.max_backups = 1;
     options.keep_daily = options.keep_weekly = options.keep_monthly = 0;
+    write_file(source / "stats" / "count", "9");
     assert(automatic(options, t + hours(9)) == Status::saved);
     assert(backups(target).size() == 1 && backups(target, true) == manual);
+}
+
+void progress_changes(const fs::path &root)
+{
+    Options options;
+    options.enabled = true;
+    options.saves = root / "saves";
+    options.mode = Mode::rotation;
+    options.max_backups = 3;
+    const auto source = options.saves / app_name;
+    const auto target = options.saves / "Backup" / app_name;
+    const auto cloud = root / "external";
+    options.cloud["dir1"] = cloud;
+    const auto slot = source / "remote" / fs::u8path(u8"perfil/partida_ñ.sav");
+    const auto level = cloud / "slots" / "level1";
+    const auto t = at(5, 1);
+
+    // The first automatic backup needs at least one progress file.
+    write_file(source / "playtime.txt", "30");
+    write_file(source / "screenshots" / "one.png", "one");
+    assert(automatic(options, t) == Status::empty);
+    assert(!fs::exists(target));
+    write_file(slot, "save 1");
+    write_file(level, "level A");
+    assert(automatic(options, t) == Status::saved);
+    const auto initial = backups(target);
+    assert(initial.size() == 1);
+    const auto manifest = initial.front() / "manifest.json";
+    const auto before = *atomic_file::read(manifest);
+    assert(before.find("GSE/remote/perfil/") != std::string::npos);
+    assert(before.find("Cloud/dir1/slots/level1") != std::string::npos);
+    assert(before.find("playtime.txt") == std::string::npos);
+
+    write_file(source / "playtime.txt", "100");
+    write_file(source / "playtime_sessions.json", "{}");
+    write_file(source / "logs" / "debug.log", "diagnostics");
+    write_file(source / "settings" / "configs.user.ini", "updated");
+    write_file(source / "screenshots" / "two.png", "two");
+    fs::remove(source / "screenshots" / "one.png");
+    assert(automatic(options, t + hours(1)) == Status::unchanged);
+
+    // Rewritten with identical bytes. Force distinct timestamps even on
+    // filesystems with coarse write times so the byte comparison must run.
+    const auto old_time = fs::last_write_time(slot);
+    write_file(slot, "save 1");
+    fs::last_write_time(slot, old_time + seconds(10));
+    assert(automatic(options, t + hours(2)) == Status::unchanged);
+    assert(backups(target) == initial);
+    assert(atomic_file::read(manifest) == before);
+
+    Manager manual(options);
+    manual.session(app, start);
+    manual.request_manual();
+    assert(finish(manual, t + hours(3)) == Status::saved);
+    assert(backups(target, true).size() == 1);
+
+    // A real same-size change is still detected even if a newer manual
+    // backup already contains those bytes.
+    write_file(slot, "save 2");
+    fs::last_write_time(slot, old_time + seconds(20));
+    manual.request_manual();
+    assert(finish(manual, t + hours(4)) == Status::saved);
+    const auto pinned = backups(target, true);
+    assert(pinned.size() == 2);
+    assert(automatic(options, t + hours(5)) == Status::saved);
+    const auto second = backups(target).back();
+    assert(atomic_file::read(second / "GSE" / "playtime.txt") == "100");
+    assert(atomic_file::read(second / "GSE" / "screenshots" / "two.png") == "two");
+
+    // Size, path set, and byte differences each trigger a new generation.
+    const auto level_time = fs::last_write_time(level);
+    write_file(level, "level ABC");
+    fs::last_write_time(level, level_time);
+    assert(automatic(options, t + hours(6)) == Status::saved);
+    const auto three = backups(target);
+    assert(three.size() == 3);
+    for (int i = 7; i <= 10; ++i) assert(automatic(options, t + hours(i)) == Status::unchanged);
+    assert(backups(target) == three);
+    LaunchHistory history;
+    Manager no_changes(options, &history);
+    no_changes.session(app, start);
+    no_changes.frame();
+    assert(finish(no_changes, t + hours(10)) == Status::unchanged);
+    assert(history.count(app) == 1);
+    fs::rename(level, cloud / "slots" / "renamed");
+    Manager reinitialized(options, &history);
+    reinitialized.session(app, start);
+    reinitialized.frame();
+    reinitialized.tick(start + seconds(20), t + hours(11));
+    assert(backups(target) == three);
+    assert(automatic(options, t + hours(11)) == Status::saved);
+    assert(!fs::exists(initial.front()) && backups(target).size() == 3);
+    write_file(source / "achievements.json", R"({"earned":true})");
+    assert(automatic(options, t + hours(12)) == Status::saved);
+    write_file(source / "stats" / "coins", "25");
+    assert(automatic(options, t + hours(13)) == Status::saved);
+    fs::remove(slot);
+    assert(automatic(options, t + hours(14)) == Status::saved);
+    assert(automatic(options, t + hours(15)) == Status::unchanged);
+    assert(backups(target).size() == 3 && backups(target, true) == pinned);
+}
+
+void legacy_and_missing_data(const fs::path &root)
+{
+    Options options;
+    options.enabled = true;
+    options.saves = root / "saves";
+    const auto target = options.saves / "Backup" / app_name;
+    const auto cloud = root / "cloud";
+    options.cloud["dir1"] = cloud;
+    write_file(cloud / "profile", "old save");
+    assert(automatic(options, at(7, 1)) == Status::saved);
+    const auto original = backups(target).front();
+    const auto path = original / "manifest.json";
+    auto legacy = nlohmann::json::parse(*atomic_file::read(path));
+    assert(legacy.erase("progress") == 1);
+    write_file(path, legacy.dump());
+    assert(automatic(options, at(7, 2)) == Status::unchanged);
+    assert(fs::exists(original));
+    assert(atomic_file::read(path) == legacy.dump());
+    write_file(cloud / "profile", "new progress");
+    assert(automatic(options, at(7, 3)) == Status::saved);
+    const auto fresh = backups(target).front();
+    fs::remove(fresh / "Cloud" / "dir1" / "profile");
+    assert(automatic(options, at(7, 4)) == Status::saved);
+    const auto restored = backups(target).front() / "Cloud" / "dir1" / "profile";
+    assert(atomic_file::read(restored) == "new progress");
+    write_file(restored, "truncated");
+    assert(automatic(options, at(7, 5)) == Status::saved);
+    assert(atomic_file::read(backups(target).front() / "Cloud" / "dir1" / "profile") == "new progress");
 }
 
 void client_restart(const fs::path &root)
@@ -232,6 +367,7 @@ void retention(const fs::path &root)
     options.max_backups = 1;
     options.keep_daily = options.keep_weekly = options.keep_monthly = 2;
     for (auto time : {at(11, 12), at(11, 30), at(12, 1), at(12, 5), at(12, 9), at(12, 10), at(12, 10, 13)}) {
+        write_file(root / "external" / "data", std::to_string(Wall::to_time_t(time)));
         assert(automatic(options, time) == Status::saved);
     }
     const auto kept = backups(target);
@@ -252,6 +388,7 @@ void retention(const fs::path &root)
     write_file(partial / "GSE" / "remote" / "slot", "incomplete");
     write_file(target / ".partial-1" / "test", "unrelated");
     options.mode = Mode::overwrite;
+    write_file(root / "external" / "data", "new progress");
     assert(automatic(options, at(12, 11)) == Status::saved);
     for (const auto &folder : kept) assert(!fs::exists(folder));
     assert(!fs::exists(partial));
@@ -275,13 +412,19 @@ void failures(const fs::path &root)
     assert(saved.size() == 1);
 
 #ifdef _WIN32
-    // An exclusive game handle prevents reading or replacing this file.
+    // The metadata fast path can skip a locked, unchanged file. A changed
+    // file that cannot be read must still fail without replacing the backup.
+    HANDLE unchanged = CreateFileW(slot.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    assert(unchanged != INVALID_HANDLE_VALUE);
+    assert(automatic(options, at(1, 2)) == Status::unchanged);
+    CloseHandle(unchanged);
+    write_file(slot, "last save changed");
     HANDLE handle = CreateFileW(slot.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     assert(handle != INVALID_HANDLE_VALUE);
     assert(!atomic_file::write(slot, "replacement"));
     assert(automatic(options, at(1, 2)) == Status::failed);
     CloseHandle(handle);
-    assert(atomic_file::read(slot) == "last save");
+    assert(atomic_file::read(slot) == "last save changed");
     assert(backups(target) == saved);
 #endif
     options.destination = source / "bad";
@@ -303,6 +446,8 @@ int main()
     const auto root = fs::current_path() / ("backup-tests-" + std::to_string(steady_clock::now().time_since_epoch().count()));
     assert(fs::create_directory(root));
     triggers_and_sources(root / "triggers");
+    progress_changes(root / "progress-changes");
+    legacy_and_missing_data(root / "legacy");
     client_restart(root / "client-restart");
     retention(root / "retention");
     failures(root / "failures");

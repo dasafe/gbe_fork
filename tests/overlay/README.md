@@ -32,7 +32,7 @@ system clipboard.
 | Test under `tests/overlay/` | Additional sources | What it checks |
 | --- | --- | --- |
 | `storage_tests.cpp` | `dll/local_storage.cpp` and `helpers/common_helpers.cpp` | Atomic replacements, locked files, JSON serialization failures and temporary files |
-| `backup_tests.cpp` | `dll/save_backup.cpp` | Session triggers, write batches, local and Cloud data, manual copies, retention and failures |
+| `backup_tests.cpp` | `dll/save_backup.cpp` | Session triggers, write batches, progress changes, legacy snapshots, manual copies, retention and failures |
 | `percentage_tests.cpp` | None | Validation, ordering, rarity boundaries, preserving unrelated JSON and refusing stale writes |
 | `playtime_tests.cpp` | `dll/playtime.cpp` | Focus transitions, long sessions, the exact 10-minute threshold and recovery from bad files |
 | `screenshot_tests.cpp` | `dll/screenshot_library.cpp` and `dll/screenshot_format.cpp` | Pixel layouts, HDR, row stride, queue priority, crop size and colliding filenames |
