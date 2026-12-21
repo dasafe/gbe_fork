@@ -140,9 +140,9 @@ void Steam_Overlay::screenshot_notice(screenshots::Notice notice)
     if (msg) submit_notification(notification_type::screenshot, msg);
 }
 
-screenshots::Cache::Slot *Steam_Overlay::gallery_image(const std::string &name, bool small)
+screenshots::Cache::Slot *Steam_Overlay::gallery_image(const std::string &name, bool is_thumbnail)
 {
-    return gallery.image(name, small, [this]{ return _renderer->CreateResource(); });
+    return gallery.image(name, is_thumbnail, [this]{ return _renderer->CreateResource(); });
 }
 
 void Steam_Overlay::add_pin(const std::string &name, ImVec4 crop)

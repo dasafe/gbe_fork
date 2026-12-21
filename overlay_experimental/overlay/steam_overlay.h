@@ -333,7 +333,7 @@ class Steam_Overlay
     void process_captured_screenshots();
     void set_preview(std::string name);
     void screenshot_notice(screenshots::Notice notice);
-    screenshots::Cache::Slot *gallery_image(const std::string &name, bool small = false);
+    screenshots::Cache::Slot *gallery_image(const std::string &name, bool is_thumbnail = false);
 
     // Drag state for the crop-rectangle editor. The pin version lives inside
     // PinnedScreenshot (per-pin); the preview version is shared since only

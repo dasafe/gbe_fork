@@ -76,8 +76,8 @@ public:
     const File *find(const std::string &name) const;
     std::string adjacent(const std::string &name, int step) const;
     template<class Factory>
-    Cache::Slot *image(const std::string &name, bool small, Factory create) {
-        return cache.get(worker, folder, name, small, create);
+    Cache::Slot *image(const std::string &name, bool is_thumbnail, Factory create) {
+        return cache.get(worker, folder, name, is_thumbnail, create);
     }
 };
 } // namespace screenshots
