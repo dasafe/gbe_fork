@@ -413,6 +413,8 @@ public:
     // 0=disable the F12 screenshot feature
     // default=1
     bool enable_screenshot = true;
+    bool screenshot_hdr10 = false;
+    bool remember_pinned_screenshots = false;
     std::vector<std::string> overlay_screenshot_keys{};
     // minimum time interval between achievement notifications (in milliseconds)
     int achievement_notification_delay_ms = 0;

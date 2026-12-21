@@ -1772,6 +1772,9 @@ static void parse_overlay_general_config(class Settings *settings_client, class 
     settings_client->enable_screenshot = ini.GetBoolValue("overlay::general", "enable_screenshot", settings_client->enable_screenshot);
     settings_server->enable_screenshot = ini.GetBoolValue("overlay::general", "enable_screenshot", settings_server->enable_screenshot);
 
+    settings_client->screenshot_hdr10 = ini.GetBoolValue("overlay::general", "screenshot_hdr10", false);
+    settings_client->remember_pinned_screenshots = ini.GetBoolValue("overlay::general", "remember_pinned_screenshots", false);
+
     const long ms = ini.GetLongValue("overlay::general", "fps_averaging_window_ms", 0);
     const long frames = ini.GetLongValue("overlay::general", "fps_averaging_window", 0);
     if (ms > 0) {

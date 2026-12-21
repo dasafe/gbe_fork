@@ -21,6 +21,28 @@ coordinates. The image tests cover fractional glyph coverage, adaptive height,
 PNG dimensions, localized labels and pagination. The navigation tests exercise
 history, real achievement previews and changes to the saved settings.
 
+## Data, time and screenshot tests
+
+Run each test program in a writable, disposable directory. Keep assertions enabled.
+Use the same C++17 and thread flags as above. Add `-Ihelpers` for the shared
+file helpers and link `user32` on Windows. The screenshot tests use synthetic
+pixels and a simulated renderer. They do not capture the desktop or access the
+system clipboard.
+
+| Test under `tests/overlay/` | Additional sources | What it checks |
+| --- | --- | --- |
+| `percentage_tests.cpp` | None | Validation, ordering, rarity boundaries, preserving unrelated JSON and refusing stale writes |
+| `playtime_tests.cpp` | `dll/playtime.cpp` | Focus transitions, long sessions, the exact 10-minute threshold and recovery from bad files |
+| `screenshot_tests.cpp` | `dll/screenshot_library.cpp` and `dll/screenshot_format.cpp` | Pixel layouts, HDR, row stride, queue priority, crop size and colliding filenames |
+| `gallery_tests.cpp` | `dll/screenshot_library.cpp` and `overlay_experimental/overlay/screenshot_gallery.cpp` | Delayed textures, shared previews, sorting, favorites, pin restoration and confirmed deletion |
+| `screenshot_api_tests.cpp` | `dll/screenshot_library.cpp` and `dll/steam_screenshots.cpp` | Hook routing, callbacks, lifetime of imported files, VR pairs and metadata |
+
+The format and gallery tests require `EMU_OVERLAY` and the include directory
+containing `InGameOverlay/RendererHook.h`. For the API test use the emulator's
+release includes, generated protocol headers and `EMU_RELEASE_BUILD`. The test
+supplies its own storage and callback adapters. Leave the regular implementations
+of those adapters out of its link step.
+
 ## SteamVR checks
 
 For an end-to-end check with SteamVR, start the game both with and without

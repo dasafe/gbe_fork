@@ -20,10 +20,13 @@
 
 #include "base.h"
 #include <functional>
+#include <atomic>
+#include "screenshot_library.h"
+#include "screenshot_worker.h"
 
 struct screenshot_infos_t {
-	std::string screenshot_name{};
-	nlohmann::json metadatas{};
+    screenshots::File file{};
+    nlohmann::json metadatas{};
 };
 
 class Steam_Screenshots :
@@ -31,21 +34,40 @@ public ISteamScreenshots001,
 public ISteamScreenshots002,
 public ISteamScreenshots
 {
-	class Local_Storage *local_storage{};
-	class SteamCallBacks *callbacks{};
+    SteamCallBacks *callbacks;
+    RunEveryRunCB *pump;
+    std::filesystem::path folder;
+    std::atomic_bool hooked{false}, attached{false};
+    std::atomic_uint requested{0}, captures{0}, failures{0}, next_handle{100};
+
+    struct Pending {
+        ScreenshotHandle handle;
+        std::future<screenshots::Saved> result;
+    };
+    screenshots::Worker writer;
+    std::mutex pending_mutex;
+    std::deque<Pending> pending;
+    std::vector<screenshots::Saved> notifications;
+    std::map<ScreenshotHandle, screenshot_infos_t> _screenshots;
+
+    static void run(void *self);
+    void complete(bool notify);
+    bool write_metadata(const screenshot_infos_t &info);
+    ScreenshotHandle import_image(const char *file, int w, int h, int vr_type, const char *vr_file);
 
 public:
-    bool hooked = false;
-    // Callback set by Steam_Overlay to delegate overlay screenshots to the renderer hook
-    std::function<void()> overlay_take_screenshot{};
+    Steam_Screenshots(Local_Storage *storage, SteamCallBacks *callbacks, RunEveryRunCB *pump);
+    ~Steam_Screenshots();
 
-private:
-	std::map<ScreenshotHandle, screenshot_infos_t> _screenshots{};
-
-	ScreenshotHandle create_screenshot_handle();
-
-public:
-	Steam_Screenshots(class Local_Storage* local_storage, class SteamCallBacks* callbacks);
+    // Render-thread entry points never acquire global_mutex. The Steam callback
+    // pump handles registration, tagging and callbacks on the client thread.
+    void attach(bool active);
+    bool take_request();
+    void capture_failed() { ++failures; }
+    ScreenshotHandle submit(std::string name, size_t bytes, std::function<screenshots::ImagePtr()> image,
+                            int vr_type = 0, std::function<screenshots::ImagePtr()> stereo = {});
+    std::vector<screenshots::Saved> take_notifications();
+    const auto &directory() const { return folder; }
 
 	// Writes a screenshot to the user's screenshot library given the raw image data, which must be in RGB format.
 	// The return value is a handle that is valid for the duration of the game process and can be used to apply tags.

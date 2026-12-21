@@ -6,6 +6,8 @@
 #include <queue>
 #include <deque>
 
+class Steam_Screenshots;
+
 #ifdef EMU_OVERLAY
 
 #include <future>
@@ -18,6 +20,7 @@
 #include "overlay/achievement_list.h"
 #include "overlay/vr_overlay.h"
 #include "overlay/controller_toggle.h"
+#include "overlay/screenshot_gallery.h"
 
 static constexpr size_t max_chat_len = 768;
 
@@ -131,6 +134,7 @@ class Steam_Overlay
     class Networking* network;
     class PlaytimeCounter* playtime_counter;
     PlaytimeSnapshot playtime{};
+    Steam_Screenshots *screenshot_api;
     class Steam_Overlay_Stats stats;
 
     // friend id, show client window (to chat and accept invite maybe)
@@ -231,43 +235,17 @@ class Steam_Overlay
     // optionally toggles the overlay via a game controller button. Off by default.
     ControllerToggle controller_toggle{};
 
-    struct ScreenshotItem {
-        std::string filename;
-        std::string full_path;
-        InGameOverlay::RendererResource_t* texture = nullptr;
-        // Keep pixel data alive until the GPU has consumed it (AttachResource does NOT own the data)
-        std::vector<uint8_t> thumbnail_pixels{};
-        bool selected = false;
-        bool failed_to_load = false;
-        time_t mtime = 0;  // file modification time, 0 = unknown
-    };
-
-    struct CapturedScreenshot {
-        uint32_t width;
-        uint32_t height;
-        std::vector<uint8_t> pixels_rgb;
-    };
-
-    std::vector<ScreenshotItem> screenshot_items{};
-    bool screenshots_loaded = false;
+    screenshots::Gallery gallery;
     bool show_screenshots_window = false;
-    std::string preview_screenshot_path{};
-    InGameOverlay::RendererResource_t* preview_texture = nullptr;
-    // Persistent storage for preview/pin pixel data (AttachResource does NOT own the data)
-    std::vector<uint8_t> preview_pixels{};
-    uint32_t preview_pixels_w = 0;
-    uint32_t preview_pixels_h = 0;
-    int preview_index = -1;
-    bool preview_open_active = false;       // true between OpenPopup and explicit close
-    bool preview_delete_pending = false;    // true while inline delete confirmation is shown in preview
-    bool preview_crop_mode = false;         // true while the crop editor is open inside the preview
-    ImVec4 preview_crop_rect = { 0, 0, 0, 0 };        // current selection in source pixels (0,0,0,0 = full image)
-    ImVec4 preview_crop_rect_prev = { 0, 0, 0, 0 };   // saved on entering crop mode (for Cancel)
-    bool delete_confirm_open_active = false;
-
+    bool pins_overlay_was_open = false;
+    std::string preview_screenshot_path;
+    bool preview_open_active = false;
+    bool preview_crop_mode = false;
+    bool save_crop_mode = false;
+    bool preview_delete_pending = false;
+    float preview_zoom = 1.f;
+    ImVec4 preview_crop_rect{};
     bool show_delete_confirmation = false;
-    bool delete_all_selected = false;
-    std::string single_delete_path;
 
     // Drag state for the crop-rectangle editor. Used by both the pin and the
     // preview crop flows. `handle` follows the same convention as in the
@@ -284,8 +262,7 @@ class Steam_Overlay
     struct PinnedScreenshot {
         uint64_t id;                              // unique per-pin ID for ImGui window identity
         std::string path;
-        InGameOverlay::RendererResource_t* texture = nullptr;
-        std::vector<uint8_t> pixels;
+        bool restoring = false;
         uint32_t pixels_w = 0, pixels_h = 0;
         float opacity = 1.0f;
         bool pos_set = false;
@@ -307,8 +284,9 @@ class Steam_Overlay
     // Maximum dimension (px) for a context-menu-initiated pin. Generous — modern monitors are large.
     static constexpr float kContextPinMaxDim = 800.0f;
 
-    std::vector<CapturedScreenshot> captured_screenshots_queue{};
-    std::mutex captured_screenshots_mutex{};
+    bool screenshot_key_held = true;
+    std::atomic_bool screenshot_in_flight{false};
+    std::chrono::steady_clock::time_point screenshot_requested_at{};
 
     // font stuff - now supporting independent font sizes
     ImFontAtlas fonts_atlas{};
@@ -336,6 +314,7 @@ class Steam_Overlay
 
     void parse_key_combo();
     void parse_screenshot_key_combo();
+    void poll_screenshot_hotkey();
     void parse_controller_toggle();
     void poll_controller_toggle();
     bool submit_notification(
@@ -345,16 +324,16 @@ class Steam_Overlay
         Overlay_Achievement *ach = nullptr
     );
 
-    void refresh_screenshots_list();
     void render_gallery_window();
+    void render_gallery_grid();
+    void render_screenshot_preview();
     void render_pinned_screenshot();
+    void remember_pins();
+    void add_pin(const std::string &name, ImVec4 crop = {});
     void process_captured_screenshots();
-    // Clears all preview-popup state (path, index, texture, pixels). Does NOT call CloseCurrentPopup.
-    void clear_preview_state();
-    // Removes a single pinned screenshot by ID (cleans up GPU resources).
-    void unpin_screenshot(uint64_t id);
-    // Removes all pinned screenshots (cleans up GPU resources).
-    void unpin_all_screenshots();
+    void set_preview(std::string name);
+    void screenshot_notice(screenshots::Notice notice);
+    screenshots::Cache::Slot *gallery_image(const std::string &name, bool small = false);
 
     // Drag state for the crop-rectangle editor. The pin version lives inside
     // PinnedScreenshot (per-pin); the preview version is shared since only
@@ -436,7 +415,7 @@ class Steam_Overlay
     static void overlay_networking_callback(void* object, Common_Message* msg);
     
 public:
-    Steam_Overlay(Settings* settings, Local_Storage *local_storage, SteamCallResults* callback_results, SteamCallBacks* callbacks, RunEveryRunCB* run_every_runcb, Networking *network, PlaytimeCounter* playtime_counter);
+    Steam_Overlay(Settings* settings, Local_Storage *local_storage, SteamCallResults* callback_results, SteamCallBacks* callbacks, RunEveryRunCB* run_every_runcb, Networking *network, PlaytimeCounter* playtime_counter, Steam_Screenshots* screenshot_api);
 
     ~Steam_Overlay();
 
@@ -478,7 +457,7 @@ class PlaytimeCounter;
 class Steam_Overlay
 {
 public:
-    Steam_Overlay(Settings* settings, Local_Storage *local_storage, SteamCallResults* callback_results, SteamCallBacks* callbacks, RunEveryRunCB* run_every_runcb, Networking* network, PlaytimeCounter* playtime_counter) {}
+    Steam_Overlay(Settings* settings, Local_Storage *local_storage, SteamCallResults* callback_results, SteamCallBacks* callbacks, RunEveryRunCB* run_every_runcb, Networking* network, PlaytimeCounter* playtime_counter, Steam_Screenshots* screenshot_api) {}
     ~Steam_Overlay() {}
 
     bool Ready() const { return false; }

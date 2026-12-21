@@ -283,6 +283,17 @@ This feature is **highly experimental** and might cause crashes or other problem
 
 Alternatively, you can use the dedicated tool `lobby_connect` to join a game lobby.  
 
+### Screenshots
+
+Press **F12** once per screenshot, or set `screenshot_combo` under `[overlay::hotkeys]` in `configs.overlay.ini`. If a game handles screenshots itself, the hotkey asks the game to capture the frame. Otherwise the overlay captures the game before drawing its own windows. The emulator saves PNG files in the game's `screenshots` folder and appends a number if the name already exists.
+
+Open **Screenshots** to sort by date, mark favorites, preview a capture or pin it over the game. Use **Pin crop** to display a selected area and **Save crop** to create another PNG while keeping the original. The **Copy** button uses the Windows clipboard or the Linux `wl-copy` or `xclip` utility. Deleting a capture also removes its associated metadata and paired VR image.
+
+The following options belong in `[overlay::general]`.
+
+* `remember_pinned_screenshots=1` restores pin positions, sizes, crops and opacity on the next launch. This is off by default. Favorites and sort order persist independently in the game's `screenshot_gallery.json`.
+* `screenshot_hdr10=1` enables HDR10 conversion for games with a 10-bit PQ back buffer. Leave this off for SDR. Floating-point scRGB captures use automatic tone mapping. The resulting PNG is SDR.
+
 ---
 
 ## Overlay notifications sounds:

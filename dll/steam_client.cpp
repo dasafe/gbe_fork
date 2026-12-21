@@ -99,7 +99,9 @@ Steam_Client::Steam_Client()
     const auto time_path = settings_client->playtime.record_total ?
         std::filesystem::u8path(local_storage->get_path("")) : std::filesystem::path{};
     playtime_counter = new PlaytimeCounter(time_path, settings_client->playtime);
-    steam_overlay = new Steam_Overlay(settings_client, local_storage, callback_results_client, callbacks_client, run_every_runcb, network, playtime_counter);
+    steam_screenshots = new Steam_Screenshots(local_storage, callbacks_client, run_every_runcb);
+    steam_overlay = new Steam_Overlay(settings_client, local_storage, callback_results_client, callbacks_client,
+                                     run_every_runcb, network, playtime_counter, steam_screenshots);
 
     steam_user = new Steam_User(settings_client, local_storage, network, callback_results_client, callbacks_client, false);
     steam_friends = new Steam_Friends(settings_client, local_storage, network, callback_results_client, callbacks_client, run_every_runcb, steam_overlay);
@@ -113,7 +115,6 @@ Steam_Client::Steam_Client()
     steam_apps = new Steam_Apps(settings_client, callback_results_client, callbacks_client);
     steam_networking = new Steam_Networking(settings_client, network, callbacks_client, run_every_runcb);
     steam_remote_storage = new Steam_Remote_Storage(settings_client, ugc_bridge, local_storage, callback_results_client, callbacks_client, run_every_runcb);
-    steam_screenshots = new Steam_Screenshots(local_storage, callbacks_client);
     steam_http = new Steam_HTTP(settings_client, network, callback_results_client, callbacks_client);
     steam_controller = new Steam_Controller(settings_client, callback_results_client, callbacks_client, run_every_runcb);
     steam_ugc = new Steam_UGC(settings_client, ugc_bridge, local_storage, callback_results_client, callbacks_client);
@@ -208,7 +209,6 @@ Steam_Client::~Steam_Client()
     DEL_INST(steam_apps);
     DEL_INST(steam_networking);
     DEL_INST(steam_remote_storage);
-    DEL_INST(steam_screenshots);
     DEL_INST(steam_http);
     DEL_INST(steam_controller);
     DEL_INST(steam_ugc);
@@ -242,6 +242,7 @@ Steam_Client::~Steam_Client()
     DEL_INST(steam_user);
 
     DEL_INST(steam_overlay);
+    DEL_INST(steam_screenshots);
     DEL_INST(playtime_counter);
 
     DEL_INST(callbacks_server);

@@ -1817,10 +1817,10 @@ const char translationScreenshots[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_B
   u8"Снимки экрана",
 
 	// 22 - Spanish
-  u8"Screenshots",
+  u8"Capturas",
 
 	// 23 - Latin American
-  u8"Screenshots",
+  u8"Capturas",
 
 	// 24 - Swedish
   u8"Screenshots",
@@ -5085,10 +5085,10 @@ const char translationScreenshotSaved[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATI
   u8"Снимок экрана сохранён: ",
 
 	// 22 - Spanish
-  u8"Screenshot saved: ",
+  u8"Captura guardada: ",
 
 	// 23 - Latin American
-  u8"Screenshot saved: ",
+  u8"Captura guardada: ",
 
 	// 24 - Swedish
   u8"Screenshot saved: ",
@@ -5181,10 +5181,10 @@ const char translationUnpinAll[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFF
   u8"Открепить всё",
 
 	// 22 - Spanish
-  u8"Unpin all",
+  u8"Desfijar todas",
 
 	// 23 - Latin American
-  u8"Unpin all",
+  u8"Desfijar todas",
 
 	// 24 - Swedish
   u8"Unpin all",
@@ -5277,10 +5277,10 @@ const char translationDeleteSelected[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATIO
   u8"Удалить выбранное",
 
 	// 22 - Spanish
-  u8"Delete selected",
+  u8"Eliminar selección",
 
 	// 23 - Latin American
-  u8"Delete selected",
+  u8"Eliminar selección",
 
 	// 24 - Swedish
   u8"Delete selected",
@@ -5373,10 +5373,10 @@ const char translationOpenFolder[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BU
   u8"Открыть папку",
 
 	// 22 - Spanish
-  u8"Open Folder",
+  u8"Abrir carpeta",
 
 	// 23 - Latin American
-  u8"Open Folder",
+  u8"Abrir carpeta",
 
 	// 24 - Swedish
   u8"Open Folder",
@@ -5469,10 +5469,10 @@ const char translationNoScreenshotsYet[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLAT
   u8"Снимков экрана пока нет",
 
 	// 22 - Spanish
-  u8"No screenshots yet",
+  u8"Todavía no hay capturas",
 
 	// 23 - Latin American
-  u8"No screenshots yet",
+  u8"Todavía no hay capturas",
 
 	// 24 - Swedish
   u8"No screenshots yet",
@@ -5565,10 +5565,10 @@ const char translationDelete[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFER
   u8"Удалить",
 
 	// 22 - Spanish
-  u8"Delete",
+  u8"Eliminar",
 
 	// 23 - Latin American
-  u8"Delete",
+  u8"Eliminar",
 
 	// 24 - Swedish
   u8"Delete",
@@ -5661,10 +5661,10 @@ const char translationScreenshotPreview[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLA
   u8"Предпросмотр снимка экрана",
 
 	// 22 - Spanish
-  u8"Screenshot Preview",
+  u8"Vista previa",
 
 	// 23 - Latin American
-  u8"Screenshot Preview",
+  u8"Vista previa",
 
 	// 24 - Swedish
   u8"Screenshot Preview",
@@ -5757,10 +5757,10 @@ const char translationPrev[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFER_S
   u8"< Пред.",
 
 	// 22 - Spanish
-  u8"< Prev",
+  u8"< Anterior",
 
 	// 23 - Latin American
-  u8"< Prev",
+  u8"< Anterior",
 
 	// 24 - Swedish
   u8"< Prev",
@@ -5853,10 +5853,10 @@ const char translationPin[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFER_SI
   u8"Закрепить",
 
 	// 22 - Spanish
-  u8"Pin",
+  u8"Fijar",
 
 	// 23 - Latin American
-  u8"Pin",
+  u8"Fijar",
 
 	// 24 - Swedish
   u8"Pin",
@@ -5949,10 +5949,10 @@ const char translationCrop[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFER_S
   u8"Обрезать",
 
 	// 22 - Spanish
-  u8"Crop",
+  u8"Recortar",
 
 	// 23 - Latin American
-  u8"Crop",
+  u8"Recortar",
 
 	// 24 - Swedish
   u8"Crop",
@@ -6045,10 +6045,10 @@ const char translationNext[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFER_S
   u8"След. >",
 
 	// 22 - Spanish
-  u8"Next >",
+  u8"Siguiente >",
 
 	// 23 - Latin American
-  u8"Next >",
+  u8"Siguiente >",
 
 	// 24 - Swedish
   u8"Next >",
@@ -6141,10 +6141,10 @@ const char translationDeleteThisScreenshot[TRANSLATION_NUMBER_OF_LANGUAGES][TRAN
   u8"Удалить этот снимок экрана?",
 
 	// 22 - Spanish
-  u8"Delete this screenshot?",
+  u8"¿Eliminar esta captura?",
 
 	// 23 - Latin American
-  u8"Delete this screenshot?",
+  u8"¿Eliminar esta captura?",
 
 	// 24 - Swedish
   u8"Delete this screenshot?",
@@ -6237,10 +6237,10 @@ const char translationDeleteAllScelectedScreenshots[TRANSLATION_NUMBER_OF_LANGUA
   u8"Удалить все выбранные снимки экрана?",
 
 	// 22 - Spanish
-  u8"Delete all selected screenshots?",
+  u8"¿Eliminar todas las capturas seleccionadas?",
 
 	// 23 - Latin American
-  u8"Delete all selected screenshots?",
+  u8"¿Eliminar todas las capturas seleccionadas?",
 
 	// 24 - Swedish
   u8"Delete all selected screenshots?",
@@ -6333,10 +6333,10 @@ const char translationYes[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFER_SI
   u8"Да",
 
 	// 22 - Spanish
-  u8"Yes",
+  u8"Sí",
 
 	// 23 - Latin American
-  u8"Yes",
+  u8"Sí",
 
 	// 24 - Swedish
   u8"Yes",
@@ -6525,10 +6525,10 @@ const char translationConfirmDelete[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION
   u8"Подтвердить удаление",
 
 	// 22 - Spanish
-  u8"Confirm Delete",
+  u8"Confirmar eliminación",
 
 	// 23 - Latin American
-  u8"Confirm Delete",
+  u8"Confirmar eliminación",
 
 	// 24 - Swedish
   u8"Confirm Delete",
@@ -6621,10 +6621,10 @@ const char translationConfirm[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFE
   u8"Подтвердить",
 
 	// 22 - Spanish
-  u8"Confirm",
+  u8"Confirmar",
 
 	// 23 - Latin American
-  u8"Confirm",
+  u8"Confirmar",
 
 	// 24 - Swedish
   u8"Confirm",
@@ -6717,10 +6717,10 @@ const char translationCancel[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFER
   u8"Отмена",
 
 	// 22 - Spanish
-  u8"Cancel",
+  u8"Cancelar",
 
 	// 23 - Latin American
-  u8"Cancel",
+  u8"Cancelar",
 
 	// 24 - Swedish
   u8"Cancel",
@@ -6813,10 +6813,10 @@ const char translationPinnedScreenshots[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLA
   u8"Закреплённый снимок экрана###pinned_ss_%llu",
 
 	// 22 - Spanish
-  u8"Pinned Screenshot###pinned_ss_%llu",
+  u8"Captura fijada###pinned_ss_%llu",
 
 	// 23 - Latin American
-  u8"Pinned Screenshot###pinned_ss_%llu",
+  u8"Captura fijada###pinned_ss_%llu",
 
 	// 24 - Swedish
   u8"Pinned Screenshot###pinned_ss_%llu",
@@ -6909,10 +6909,10 @@ const char translationOpacity[TRANSLATION_NUMBER_OF_LANGUAGES][TRANSLATION_BUFFE
   u8"Прозрачность",
 
 	// 22 - Spanish
-  u8"Opacity",
+  u8"Opacidad",
 
 	// 23 - Latin American
-  u8"Opacity",
+  u8"Opacidad",
 
 	// 24 - Swedish
   u8"Opacity",
