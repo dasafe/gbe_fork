@@ -175,7 +175,7 @@ You can use https://steamdb.info/ to list items and attributes they have and put
 
 Each achievement can include an `unlock_percentage` from 0 to 100. Values up to 1% use the legendary effect, and values above 1% through 10% use the epic effect. A missing or invalid percentage has no rarity effect.
 
-When networking is enabled and `disable_lan_only=1`, the emulator can refresh these values from Steam at each launch. It updates only matching entries in the existing `steam_settings/achievements.json`, preserving names, translations, icons and the rest of the file. Set `auto_fetch_achievement_percentages=0` in `[main::stats]` to keep your local values.
+By default, the emulator reads percentages from the local file. To refresh them from Steam at each launch, set `auto_fetch_achievement_percentages=1` in `[main::stats]` in `configs.main.ini`. This requires networking to be enabled and `disable_lan_only=1`. The update changes only the percentages of matching entries in the existing `steam_settings/achievements.json`, preserving names, translations, icons and the rest of the file.
 
 Keep in mind that some item are not valid to have in your inventory.  
 ---
