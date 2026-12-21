@@ -72,9 +72,16 @@ void Steam_User_Stats::load_achievements()
     local_storage->load_json_file("", achievements_user_file, user_achievements);
 }
 
-void Steam_User_Stats::save_achievements()
+bool Steam_User_Stats::save_achievement(const std::string &name, nlohmann::json updated)
 {
-    local_storage->write_json_file("", achievements_user_file, user_achievements);
+    // Keep an unsuccessful write retryable. Neither the cache nor callbacks
+    // should advertise changes that never reached the save file.
+    const bool existed = user_achievements.contains(name);
+    user_achievements[name].swap(updated);
+    if (local_storage->write_json_file("", achievements_user_file, user_achievements)) return true;
+    if (existed) user_achievements[name].swap(updated);
+    else user_achievements.erase(name);
+    return false;
 }
 
 int Steam_User_Stats::load_ach_icon(nlohmann::json &defined_ach, bool achieved)
@@ -211,11 +218,11 @@ Steam_User_Stats::InternalSetResult<bool> Steam_User_Stats::set_achievement_inte
 
         auto ach = user_achievements.find(internal_name);
         if (user_achievements.end() == ach || ach->value("earned", false) == false) {
-            user_achievements[internal_name]["earned"] = true;
-            user_achievements[internal_name]["earned_time"] =
+            auto updated = ach == user_achievements.end() ? nlohmann::json::object() : *ach;
+            updated["earned"] = true;
+            updated["earned_time"] =
                 std::chrono::duration_cast<std::chrono::duration<uint32>>(std::chrono::system_clock::now().time_since_epoch()).count();
-
-            save_achievements();
+            if (!save_achievement(internal_name, std::move(updated))) return {};
 
             result.notify_server = !settings->disable_sharing_stats_with_gameserver;
 
@@ -267,9 +274,10 @@ Steam_User_Stats::InternalSetResult<bool> Steam_User_Stats::clear_achievement_in
             ach->value("earned", true) == true ||
             ach->value("earned_time", static_cast<uint32>(UINT32_MAX)) == UINT32_MAX) {
             
-            user_achievements[internal_name]["earned"] = false;
-            user_achievements[internal_name]["earned_time"] = static_cast<uint32>(0);
-            save_achievements();
+            auto updated = ach == user_achievements.end() ? nlohmann::json::object() : *ach;
+            updated["earned"] = false;
+            updated["earned_time"] = static_cast<uint32>(0);
+            if (!save_achievement(internal_name, std::move(updated))) return {};
 
             result.notify_server = !settings->disable_sharing_stats_with_gameserver;
 
@@ -553,10 +561,10 @@ bool Steam_User_Stats::IndicateAchievementProgress( const char *pchName, uint32 
         const auto old = user_achievements.find(actual_ach_name);
         if (old == user_achievements.end() || old->value("progress", ~nCurProgress) != nCurProgress ||
             old->value("max_progress", uint32{}) != nMaxProgress) {
-            user_achievements[actual_ach_name]["progress"] = nCurProgress;
-            user_achievements[actual_ach_name]["max_progress"] = nMaxProgress;
-            
-            save_achievements();
+            auto updated = old == user_achievements.end() ? nlohmann::json::object() : *old;
+            updated["progress"] = nCurProgress;
+            updated["max_progress"] = nMaxProgress;
+            if (!save_achievement(actual_ach_name, std::move(updated))) return false;
             
             overlay->AddAchievementNotification(actual_ach_name, user_achievements[actual_ach_name], true);
         }

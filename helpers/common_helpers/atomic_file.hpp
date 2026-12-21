@@ -31,6 +31,24 @@ inline std::optional<std::string> read(const fs::path &path)
     return bytes;
 }
 
+// A process may have stopped before replacing the target. Never expose a
+// staging file as a game save. Match the complete name emitted by write().
+inline bool is_temporary(const fs::path &path)
+{
+    const auto name = path.filename().u8string();
+    constexpr std::string_view prefix = ".gse-tmp-";
+    if (name.compare(0, prefix.size(), prefix)) return false;
+    auto pos = prefix.size();
+    for (int field = 0; field < 3; ++field) {
+        auto end = name.find_first_not_of("0123456789", pos);
+        if (pos >= name.size() || end == pos) return false;
+        if (field == 2) return end == std::string::npos;
+        if (end == std::string::npos || name[end] != '-') return false;
+        pos = end + 1;
+    }
+    return false;
+}
+
 // Write in the destination directory. A failed operation never removes the original.
 inline bool write(const fs::path &path, std::string_view bytes, bool replace = true,
                   const std::string *expected = nullptr)
@@ -41,10 +59,9 @@ inline bool write(const fs::path &path, std::string_view bytes, bool replace = t
 #else
     const auto pid = getpid();
 #endif
-    fs::path tmp = path;
-    tmp += ".tmp-" + std::to_string(pid) + "-" +
+    fs::path tmp = path.parent_path() / (".gse-tmp-" + std::to_string(pid) + "-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
-        std::to_string(serial.fetch_add(1));
+        std::to_string(serial.fetch_add(1)));
     struct Cleanup {
         const fs::path &path;
         ~Cleanup() { std::error_code ec; fs::remove(path, ec); }

@@ -16,6 +16,8 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/local_storage.h"
+#include "common_helpers/atomic_file.hpp"
+#include <climits>
 
 #if defined(__WINDOWS__)
 // NOTE: stb_image_write
@@ -312,6 +314,7 @@ static std::vector<struct File_Data> get_filenames_recursive_w(std::wstring base
                 std::transform(lower.begin(), lower.end(), std::back_inserter(output), [&dir_name](File_Data f) {f.name = utf8_encode(dir_name) + "\\" + f.name; return f;});
             } else {
                 File_Data f;
+                if (atomic_file::is_temporary(ffd.cFileName)) continue;
                 f.name = utf8_encode(ffd.cFileName);
                 output.push_back(f);
             }
@@ -436,6 +439,7 @@ static std::vector<struct File_Data> get_filenames_recursive(std::string base_pa
         {
             if (dp->d_type == DT_REG) {
                 File_Data f;
+                if (atomic_file::is_temporary(dp->d_name)) continue;
                 f.name = dp->d_name;
                 output.push_back(f);
             } else if (dp->d_type == DT_DIR) {
@@ -589,14 +593,15 @@ int Local_Storage::store_file_data(std::string folder, std::string file, const c
         file_folder = file.substr(0,pos);
     }
 
-    create_directory(folder + file_folder);
-    std::ofstream myfile;
-    myfile.open(std::filesystem::u8path(folder + file), std::ios::binary | std::ios::out);
-    if (!myfile.is_open()) return -1;
-    myfile.write(data, length);
-    int position = static_cast<int>(myfile.tellp());
-    myfile.close();
-    return position;
+    if ((!data && length) || length > INT_MAX) return -1;
+    try {
+        create_directory(folder + file_folder);
+        const std::string_view bytes(data ? data : "", length);
+        if (atomic_file::write(std::filesystem::u8path(folder + file), bytes)) return static_cast<int>(length);
+    } catch (const std::exception &error) {
+        PRINT_DEBUG("Failed to store '%s': %s", file.c_str(), error.what());
+    }
+    return -1;
 }
 
 std::string Local_Storage::get_path(std::string folder)
@@ -872,15 +877,14 @@ bool Local_Storage::write_json_file(std::string folder, std::string const&file, 
     std::string inv_path(save_directory + appid + folder);
     std::string full_path(inv_path + file);
 
-    create_directory(inv_path);
-
-    std::ofstream inventory_file(std::filesystem::u8path(full_path), std::ios::trunc | std::ios::out | std::ios::binary);
-    if (inventory_file) {
-        inventory_file << std::setw(2) << json;
-        return true;
+    try {
+        create_directory(inv_path);
+        if (atomic_file::write(std::filesystem::u8path(full_path), json.dump(2))) return true;
+    } catch (const std::exception &error) {
+        PRINT_DEBUG("Failed to store JSON '%s': %s", full_path.c_str(), error.what());
     }
 
-    PRINT_DEBUG("Couldn't open file '%s' to write json", full_path.c_str());
+    PRINT_DEBUG("Could not save JSON '%s'", full_path.c_str());
 
     reset_LastError();
     return false;

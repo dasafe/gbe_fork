@@ -136,7 +136,7 @@ private:
 
     void load_achievements_db();
     void load_achievements();
-    void save_achievements();
+    bool save_achievement(const std::string &name, nlohmann::json updated);
     void fetch_and_update_global_percentages(uint32 appid, std::string path);
     void apply_fetched_percentages();
     void complete_percentage_request(SteamAPICall_t call);

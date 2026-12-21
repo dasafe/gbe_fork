@@ -25,8 +25,6 @@ bool Steam_User_Stats::clear_stats_internal()
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    bool notify_server = false;
-    
     for (const auto &stat : settings->getStats()) {
         std::string stat_name(common_helpers::to_lower(stat.first));
 
@@ -35,16 +33,11 @@ bool Steam_User_Stats::clear_stats_internal()
         case StatInfo::STAT_TYPE_INT: {
             auto data = stat.second.default_value_int;
 
-            bool needs_disk_write = false;
             auto it_res = stats_cache_int.find(stat_name);
-            if (stats_cache_int.end() == it_res || it_res->second != data) {
-                needs_disk_write = true;
-                notify_server = true;
-            }
-
+            if (it_res != stats_cache_int.end() && it_res->second == data) break;
+            if (local_storage->store_data(Local_Storage::stats_storage_folder, stat_name,
+                reinterpret_cast<char *>(&data), sizeof(data)) != sizeof(data)) return false;
             stats_cache_int[stat_name] = data;
-            
-            if (needs_disk_write) local_storage->store_data(Local_Storage::stats_storage_folder, stat_name, (char *)&data, sizeof(data));
         }
         break;
 
@@ -52,16 +45,11 @@ bool Steam_User_Stats::clear_stats_internal()
         case StatInfo::STAT_TYPE_AVGRATE: {
             auto data = stat.second.default_value_float;
 
-            bool needs_disk_write = false;
             auto it_res = stats_cache_float.find(stat_name);
-            if (stats_cache_float.end() == it_res || it_res->second != data) {
-                needs_disk_write = true;
-                notify_server = true;
-            }
-
+            if (it_res != stats_cache_float.end() && it_res->second == data) break;
+            if (local_storage->store_data(Local_Storage::stats_storage_folder, stat_name,
+                reinterpret_cast<char *>(&data), sizeof(data)) != sizeof(data)) return false;
             stats_cache_float[stat_name] = data;
-            
-            if (needs_disk_write) local_storage->store_data(Local_Storage::stats_storage_folder, stat_name, (char *)&data, sizeof(data));
         }
         break;
         
@@ -69,7 +57,7 @@ bool Steam_User_Stats::clear_stats_internal()
         }
     }
 
-    return notify_server;
+    return true;
 }
 
 Steam_User_Stats::InternalSetResult<int32> Steam_User_Stats::set_stat_internal( const char *pchName, int32 nData )
@@ -587,7 +575,7 @@ bool Steam_User_Stats::ResetAllStats( bool bAchievementsToo )
     PRINT_DEBUG("bAchievementsToo = %i", (int)bAchievementsToo);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
-    clear_stats_internal(); // this will save stats to disk if necessary
+    if (!clear_stats_internal()) return false;
     if (!settings->disable_sharing_stats_with_gameserver) {
         for (const auto &stat : settings->getStats()) {
             std::string stat_name(common_helpers::to_lower(stat.first));
@@ -612,14 +600,11 @@ bool Steam_User_Stats::ResetAllStats( bool bAchievementsToo )
     }
 
     if (bAchievementsToo) {
-        bool needs_disk_write = false;
-        for (auto &kv : user_achievements.items()) {
+        auto reset = user_achievements;
+        for (auto &kv : reset.items()) {
             try {
                 auto &name = kv.key();
                 auto &item = kv.value();
-                // assume "earned" is true in case the json obj exists, but the key is absent
-                if (item.value("earned", true) == true) needs_disk_write = true;
-
                 item["earned"] = false;
                 item["earned_time"] = static_cast<uint32>(0);
 
@@ -637,15 +622,18 @@ bool Steam_User_Stats::ResetAllStats( bool bAchievementsToo )
                         }
                     }
                 }catch(...){}
-                
-                // this won't actually trigger a notification, just updates the data
-                overlay->AddAchievementNotification(name, item, false);
             } catch(const std::exception& e) {
                 const char *errorMessage = e.what();
                 PRINT_DEBUG("ERROR: %s", errorMessage);
             }
         }
-        if (needs_disk_write) save_achievements();
+        if (reset != user_achievements) {
+            if (!local_storage->write_json_file("", achievements_user_file, reset)) return false;
+            user_achievements.swap(reset);
+            for (const auto &kv : user_achievements.items()) {
+                overlay->AddAchievementNotification(kv.key(), kv.value(), false);
+            }
+        }
 
         if (!settings->disable_sharing_stats_with_gameserver) {
             for (const auto &item : user_achievements.items()) {

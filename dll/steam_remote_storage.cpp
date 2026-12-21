@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_remote_storage.h"
+#include <climits>
 
 
 Downloaded_File::Downloaded_File(DownloadSource src)
@@ -269,7 +270,11 @@ bool Steam_Remote_Storage::FileWriteStreamClose( UGCFileWriteStreamHandle_t writ
     if (stream_writes.end() == request)
         return false;
 
-    local_storage->store_data(Local_Storage::remote_storage_folder, request->file_name, request->file_data.data(), static_cast<unsigned int>(request->file_data.size()));
+    const auto size = request->file_data.size();
+    if (size > INT_MAX || local_storage->store_data(Local_Storage::remote_storage_folder,
+        request->file_name, request->file_data.data(), static_cast<unsigned int>(size)) != static_cast<int>(size)) {
+        return false; // keep the stream so the caller can retry or cancel
+    }
     stream_writes.erase(request);
     return true;
 }
