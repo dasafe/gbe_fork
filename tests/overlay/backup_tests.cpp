@@ -134,6 +134,7 @@ void triggers_and_sources(const fs::path &root)
     assert(manager.status() == Status::waiting && !fs::exists(target));
     manager.write_batch(false);
     assert(finish(manager, t, start + seconds(33)) == Status::saved);
+    assert(!manager.manual_saved_recently());
     assert(backups(target).size() == 1);
     const auto original = backups(target).front();
     assert(original.filename().u8string() == "2025-12-01_12-00-00_000");
@@ -157,8 +158,13 @@ void triggers_and_sources(const fs::path &root)
     assert(atomic_file::read(original / "GSE" / "stats" / "count") == "42");
     for (int i = 0; i < 2; ++i) {
         manager.request_manual();
+        assert(!manager.manual_saved_recently());
         assert(finish(manager, t) == Status::saved);
+        assert(manager.manual_saved_recently());
+        assert(!manager.manual_saved_recently(steady_clock::now() + seconds(3)));
     }
+    manager.session(0);
+    assert(!manager.manual_saved_recently());
     const auto manual = backups(target, true);
     assert(manual.size() == 2 && backups(target).size() == 1);
     assert(manual[0].filename().u8string() == "2025-12-01_12-00-00_000_manual");
@@ -405,6 +411,11 @@ void failures(const fs::path &root)
     const auto target = options.saves / "Backup" / app_name;
     const auto slot = source / "remote" / "slot";
     assert(automatic(options, at(1, 1)) == Status::empty);
+    Manager manual(options);
+    manual.session(app, start);
+    manual.request_manual();
+    assert(finish(manual, at(1, 1)) == Status::empty);
+    assert(!manual.manual_saved_recently());
     assert(!fs::exists(target));
     write_file(slot, "last save");
     assert(automatic(options, at(1, 1)) == Status::saved);
@@ -429,6 +440,11 @@ void failures(const fs::path &root)
 #endif
     options.destination = source / "bad";
     assert(automatic(options, at(1, 3)) == Status::failed);
+    Manager invalid(options);
+    invalid.session(app, start);
+    invalid.request_manual();
+    assert(finish(invalid, at(1, 3)) == Status::failed);
+    assert(!invalid.manual_saved_recently());
     assert(!fs::exists(options.destination));
     options.destination.clear();
     options.cloud["../escape"] = source;

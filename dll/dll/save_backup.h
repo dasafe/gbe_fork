@@ -57,6 +57,7 @@ public:
     void tick(Clock::time_point now = Clock::now(),
               std::chrono::system_clock::time_point timestamp = std::chrono::system_clock::now());
     void request_manual();
+    bool manual_saved_recently(Clock::time_point now = Clock::now());
     Status status() const { return state.load(); }
     void write_batch(bool begin);
 
@@ -69,6 +70,7 @@ private:
     std::atomic<bool> rendered{false};
     bool automatic_started = false;
     bool manual_pending = false;
+    Clock::time_point manual_confirmation_until = (Clock::time_point::min)();
     std::atomic<Status> state{Status::idle};
     // An odd sequence means a batch is open. An even but changed sequence
     // means a whole batch happened while we were copying.

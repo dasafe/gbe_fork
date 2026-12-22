@@ -567,6 +567,7 @@ void Manager::session(uint32_t id, Clock::time_point now)
     std::lock_guard lock(mutex);
     if (id == app_id) return;
     app_id = id;
+    manual_confirmation_until = (Clock::time_point::min)();
     fallback = now + seconds(10);
     if (!id) {
         rendered = false;
@@ -581,7 +582,14 @@ void Manager::request_manual()
     std::lock_guard lock(mutex);
     if (!options.enabled || !app_id || state == Status::running) return;
     manual_pending = true;
+    manual_confirmation_until = (Clock::time_point::min)();
     state = Status::waiting;
+}
+
+bool Manager::manual_saved_recently(Clock::time_point now)
+{
+    std::lock_guard lock(mutex);
+    return now < manual_confirmation_until;
 }
 
 void Manager::write_batch(bool begin)
@@ -622,7 +630,11 @@ void Manager::tick(Clock::time_point now, system_clock::time_point timestamp)
     lock.lock();
     if (result == Status::waiting) {
         manual_pending = manual && app_id == id;
-    } else if (!manual) {
+    } else if (manual) {
+        // Start the confirmation after publishing the snapshot, even for slow drives.
+        if (result == Status::saved && app_id == id)
+            manual_confirmation_until = Clock::now() + seconds(3);
+    } else {
         automatic_started = true;
         if (history && (result == Status::saved || result == Status::unchanged || result == Status::cleanup_failed)) {
             history->insert(id);
