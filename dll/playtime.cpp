@@ -17,14 +17,12 @@
 
 #include "dll/playtime.h"
 #include "common_helpers/atomic_file.hpp"
-#include "json/json.hpp"
 #include <charconv>
 #include <cstdio>
 #include <limits>
 
 namespace {
 constexpr auto total_file = "playtime.txt";
-constexpr auto history_file = "playtime_sessions.json";
 
 uint64_t seconds(PlaytimeCounter::Clock::duration d)
 {
@@ -76,8 +74,8 @@ bool PlaytimeCounter::game_focused()
 }
 
 PlaytimeCounter::PlaytimeCounter(std::filesystem::path folder, PlaytimeOptions config,
-                                 bool focused, Time now, std::time_t start)
-    : options(config), directory(std::move(folder)), started(start),
+                                 bool focused, Time now)
+    : options(config), directory(std::move(folder)),
       last_tick(now), last_save(now), had_focus(focused)
 {
     if (options.record_total && !directory.empty()) load();
@@ -100,23 +98,9 @@ void PlaytimeCounter::load()
             const auto *data = total_source->data();
             const auto parsed = std::from_chars(data + first, data + end, value);
             total_writable = parsed.ec == std::errc{} && parsed.ptr == data + end;
-            if (total_writable) previous.total = value;
+            if (total_writable) initial_total = value;
         }
     }
-    if (!options.history_enabled()) return;
-    history_writable = load_source(directory / history_file, history_source);
-    if (!history_source) return;
-    const auto json = nlohmann::json::parse(*history_source, nullptr, false);
-    history_writable = json.is_object();
-    for (const char *key : {"sessions", "last_duration", "last_date"}) {
-        if (json.contains(key) && !json.at(key).is_number_unsigned()) history_writable = false;
-    }
-    if (!history_writable) return;
-    if (options.record_count) previous.sessions = json.value("sessions", uint64_t{});
-    if (options.record_last_duration && json.contains("last_duration"))
-        previous.last_duration = json.at("last_duration").get<uint64_t>();
-    if (options.record_last_date && json.contains("last_date"))
-        previous.last_date = json.at("last_date").get<std::time_t>();
 }
 
 PlaytimeSnapshot PlaytimeCounter::advance(bool focused, Time now)
@@ -129,15 +113,13 @@ PlaytimeSnapshot PlaytimeCounter::advance(bool focused, Time now)
         if (had_focus != focused) ++focus_changes;
         had_focus = focused;
     }
-    auto snapshot = previous;
-    snapshot.active = seconds(active);
-    snapshot.paused = seconds(paused);
-    snapshot.session = options.pause_session ? snapshot.active : seconds(active + paused);
-    snapshot.total = add(previous.total, options.pause_total ? snapshot.active : seconds(active + paused));
+    const auto elapsed = seconds(active + paused);
+    const auto foreground = seconds(active);
+    PlaytimeSnapshot snapshot;
+    snapshot.session = options.pause_session ? foreground : elapsed;
+    snapshot.total = add(initial_total, options.pause_total ? foreground : elapsed);
     snapshot.focus_changes = focus_changes;
-    snapshot.qualifies = active >= std::chrono::minutes(options.minimum_minutes);
-    if (snapshot.qualifies && options.record_count) snapshot.sessions = add(previous.sessions, 1);
-    snapshot.storage_error = !total_writable || !history_writable || write_error;
+    snapshot.storage_error = !total_writable || write_error;
     return snapshot;
 }
 
@@ -156,8 +138,7 @@ void PlaytimeCounter::tick(bool focused, Time now)
         if (finished) return;
         snapshot = advance(focused, now);
         if (!options.record_total || directory.empty()) return;
-        if (now - last_save < std::chrono::seconds(15) &&
-            !(snapshot.qualifies && options.history_enabled() && !qualified_saved)) return;
+        if (now - last_save < std::chrono::seconds(15)) return;
         last_save = now;
     }
     save(snapshot);
@@ -178,23 +159,13 @@ void PlaytimeCounter::finish(Time now)
 
 void PlaytimeCounter::save(const PlaytimeSnapshot &snapshot)
 {
-    bool ok = true;
+    if (!total_writable || snapshot.total == initial_total) return;
+    bool ok;
     try {
-        if (total_writable && snapshot.total != previous.total)
-            ok = store(directory / total_file, total_source, std::to_string(snapshot.total));
-        if (history_writable && options.history_enabled() && snapshot.qualifies) {
-            // Derive every checkpoint from the original count. The current
-            // session never replaces the previous session in the open overlay.
-            auto history = history_source ? nlohmann::json::parse(*history_source) : nlohmann::json::object();
-            if (options.record_count) history["sessions"] = snapshot.sessions;
-            if (options.record_last_duration) history["last_duration"] = snapshot.session;
-            if (options.record_last_date) history["last_date"] = started;
-            ok = store(directory / history_file, history_source, history.dump(2)) && ok;
-        }
+        ok = store(directory / total_file, total_source, std::to_string(snapshot.total));
     } catch (const std::exception &) {
         ok = false;
     }
-    if (snapshot.qualifies) qualified_saved = true;
     std::lock_guard lock(mutex);
     write_error = !ok;
 }

@@ -164,8 +164,6 @@ struct Overlay_Appearance {
     std::string screenshot_datetime_format = "%Y/%m/%d - %H:%M:%S";
     bool show_notification_history = false;
     bool show_playtime_in_user_info = false;
-    bool show_active_time = false;
-    bool show_paused_time = false;
     bool show_achievement_list = false;
     bool unlocked_expanded = true;
     bool locked_expanded = false;

@@ -28,40 +28,34 @@ int main()
             timer.tick(true, now + 3s);
         }
         auto snapshot = timer.observe(true, start + 300s);
-        assert(snapshot.total == 310 && snapshot.active == 90 && snapshot.session == 90 && snapshot.paused == 210);
+        assert(snapshot.total == 310 && snapshot.session == 90 && snapshot.focus_changes == 200);
         timer.finish(start + 301s);
         assert(atomic_file::read(total) == "311" && !std::filesystem::exists(history));
     }
     config.pause_total = true;
-    config.minimum_minutes = 10;
-    config.record_last_duration = config.record_count = config.record_last_date = true;
+    config.pause_session = false;
+    // The basic counter must leave any history from an older build untouched.
+    assert(atomic_file::write(history, "legacy data"));
     {
-        PlaytimeCounter timer(path, config, true, start, 1000);
-        timer.tick(false, start + 599s);
-        timer.tick(true, start + 620s);
-        assert(!std::filesystem::exists(history));
-        timer.tick(true, start + 621s);
-        const auto snapshot = timer.observe(true, start + 621s);
-        assert(snapshot.sessions == 1 && snapshot.qualifies && !snapshot.last_date);
-        timer.tick(true, start + 650s);
-        timer.finish(start + 652s);
-        assert(atomic_file::read(total) == "942");
-    }
-    const auto saved = atomic_file::read(history);
-    {
-        PlaytimeCounter timer(path, config, true, start, 3000);
-        auto snapshot = timer.observe(true, start + 599s);
-        assert(snapshot.sessions == 1 && snapshot.last_date == 1000 && snapshot.last_duration == 631);
-        timer.finish(start + 599s);
-        assert(atomic_file::read(history) == saved && atomic_file::read(total) == "1541");
+        PlaytimeCounter timer(path, config, true, start);
+        timer.tick(false, start + 14s);
+        assert(atomic_file::read(total) == "311");
+        timer.tick(false, start + 15s);
+        assert(atomic_file::read(total) == "325");
+        timer.tick(true, start + 30s);
+        const auto snapshot = timer.observe(true, start + 35s);
+        assert(snapshot.total == 330 && snapshot.session == 35);
+        timer.finish(start + 35s);
+        timer.finish(start + 45s);
+        assert(atomic_file::read(total) == "330");
+        assert(atomic_file::read(history) == "legacy data");
     }
     assert(atomic_file::write(total, "12x"));
-    assert(atomic_file::write(history, "{"));
     {
         PlaytimeCounter timer(path, config, true, start);
         assert(timer.observe(true, start + 601s).storage_error);
         timer.finish(start + 601s);
-        assert(atomic_file::read(total) == "12x" && atomic_file::read(history) == "{");
+        assert(atomic_file::read(total) == "12x" && atomic_file::read(history) == "legacy data");
     }
     assert(std::filesystem::remove(history));
     assert(std::filesystem::remove(total));

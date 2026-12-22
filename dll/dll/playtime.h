@@ -19,7 +19,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <ctime>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -29,20 +28,11 @@ struct PlaytimeOptions {
     bool record_total = false;
     bool pause_total = false;
     bool pause_session = false;
-    bool record_last_duration = false;
-    bool record_last_date = false;
-    bool record_count = false;
-    unsigned minimum_minutes = 0;
-    bool history_enabled() const { return record_last_duration || record_last_date || record_count; }
 };
 
 struct PlaytimeSnapshot {
-    uint64_t total = 0, session = 0, active = 0, paused = 0;
-    uint64_t sessions = 0;
-    std::optional<uint64_t> last_duration;
-    std::optional<std::time_t> last_date;
+    uint64_t total = 0, session = 0;
     unsigned focus_changes = 0;
-    bool qualifies = false;
     bool storage_error = false;
 };
 
@@ -52,8 +42,7 @@ public:
     using Time = Clock::time_point;
     static bool game_focused();
     PlaytimeCounter(std::filesystem::path folder, PlaytimeOptions options,
-                    bool focused = game_focused(), Time now = Clock::now(),
-                    std::time_t start = std::time(nullptr));
+                    bool focused = game_focused(), Time now = Clock::now());
     ~PlaytimeCounter();
 
     // Render and background threads share the same focus transitions. Only the
@@ -65,7 +54,6 @@ public:
 private:
     PlaytimeOptions options;
     std::filesystem::path directory;
-    std::time_t started;
     Time last_tick, last_save;
     Clock::duration active{}, paused{};
     bool had_focus;
@@ -74,10 +62,9 @@ private:
     std::mutex mutex;
     std::mutex writer;
 
-    PlaytimeSnapshot previous;
-    std::optional<std::string> total_source, history_source;
-    bool total_writable = true, history_writable = true;
-    bool qualified_saved = false;
+    uint64_t initial_total = 0;
+    std::optional<std::string> total_source;
+    bool total_writable = true;
     bool write_error = false;
 
     void load();
