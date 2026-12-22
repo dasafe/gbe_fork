@@ -1,4 +1,5 @@
 #include "overlay/screenshot_gallery.h"
+#include "overlay/screenshot_view.h"
 #include <cassert>
 #include "common_helpers/atomic_file.hpp"
 #include <thread>
@@ -28,8 +29,38 @@ struct Texture : InGameOverlay::RendererResource_t {
     void Unload(bool) override { data = nullptr; }
 };
 
+static void preview_zoom()
+{
+    const auto almost_equal = [](float a, float b) { return std::abs(a - b) < .001f; };
+    for (const auto fit : {PreviewRect::fit(800, 600, 1920, 1080), PreviewRect::fit(800, 600, 300, 900)}) {
+        PreviewView view;
+        view.wheel(fit, 1, 0, 0); // Outside the image.
+        assert(view.zoom() == 1.f);
+        const float x = fit.x + .81f * fit.w, y = fit.y + .14f * fit.h;
+        for (const float steps : {1.f, .5f, 3.f, -1.f, 40.f}) {
+            view.wheel(fit, steps, x, y);
+            const auto r = view.bounds(fit);
+            assert(almost_equal(x, r.x + .81f * r.w) && almost_equal(y, r.y + .14f * r.h));
+        }
+        assert(view.zoom() == PreviewView::max_zoom);
+        view.pan(fit, 99999, -99999);
+        auto r = view.bounds(fit);
+        assert(almost_equal(r.x, fit.x) && almost_equal(r.y + r.h, fit.y + fit.h));
+        view.pan(fit, -99999, 99999);
+        r = view.bounds(fit);
+        assert(almost_equal(r.x + r.w, fit.x + fit.w) && almost_equal(r.y, fit.y));
+        view.wheel(fit, -80, x, y);
+        r = view.bounds(fit);
+        assert(view.zoom() == 1.f && r.x == fit.x && r.y == fit.y);
+        view.zoom_at(fit, 2.f, 400, 300);
+        const auto resized = view.bounds(PreviewRect::fit(480, 330, fit.w, fit.h));
+        assert(almost_equal(resized.x + resized.w / 2, 240) && almost_equal(resized.y + resized.h / 2, 165));
+    }
+}
+
 int main()
 {
+    preview_zoom();
     const auto root = fs::current_path() / ("gallery-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const auto dir = root / "screenshots";
     Image image{1,1,{1,2,3,255}};

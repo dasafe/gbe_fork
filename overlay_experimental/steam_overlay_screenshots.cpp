@@ -6,6 +6,7 @@
 #include "dll/steam_screenshots.h"
 #include "dll/screenshot_format.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 void Steam_Overlay::poll_screenshot_hotkey()
@@ -176,8 +177,8 @@ void Steam_Overlay::set_preview(std::string name)
 {
     if (preview_delete_pending) gallery.confirmation.clear();
     preview_screenshot_path = std::move(name);
-    preview_zoom = 1.f;
-    preview_crop_mode = save_crop_mode = preview_delete_pending = false;
+    preview_view = {};
+    preview_crop_mode = preview_delete_pending = false;
     preview_crop_rect = {};
     preview_crop_drag = {};
 }
@@ -291,6 +292,7 @@ void Steam_Overlay::render_gallery_window()
     const auto colors = apply_global_style_color();
     ImGui::SetNextWindowSizeConstraints(ImVec2(360, 250), ImVec2(std::max(360.f, display.x), std::max(250.f, display.y)));
     ImGui::SetNextWindowSize(ImVec2(std::min(780.f, display.x * .85f), std::min(540.f, display.y * .85f)), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowBgAlpha(1.0f);
     if (ImGui::Begin(translationScreenshots[current_language], &show_screenshots_window)) {
         ImGui::BeginDisabled(!gallery.initialized());
         if (ImGui::Button(gallery.newest() ? text.newest : text.oldest)) gallery.reverse();
@@ -333,6 +335,7 @@ void Steam_Overlay::render_gallery_window()
             show_delete_confirmation = false;
             ImGui::OpenPopup(confirm);
         }
+        ImGui::SetNextWindowBgAlpha(1.0f);
         if (ImGui::BeginPopupModal(confirm, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             const bool single = gallery.confirmation.size() == 1;
             ImGui::TextUnformatted(single ? translationDeleteThisScreenshot[current_language]
@@ -369,7 +372,10 @@ void Steam_Overlay::render_screenshot_preview()
     ImGui::SetNextWindowSize(ImVec2(display.x * .82f, display.y * .82f), ImGuiCond_Appearing);
     ImGui::SetNextWindowSizeConstraints(ImVec2(360, 250), ImVec2(std::max(display.x, 360.f), std::max(display.y, 250.f)));
     bool open = true;
-    if (!ImGui::BeginPopupModal(title, &open, ImGuiWindowFlags_NoCollapse)) {
+    ImGui::SetNextWindowBgAlpha(1.0f);
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse;
+    if (preview_crop_mode) flags |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize;
+    if (!ImGui::BeginPopupModal(title, &open, flags)) {
         if (!open) set_preview({});
         return;
     }
@@ -420,62 +426,88 @@ void Steam_Overlay::render_screenshot_preview()
     const auto *slot = gallery_image(preview_screenshot_path);
     const auto id = slot ? slot->id() : 0;
     const auto image = slot ? slot->pixels : nullptr;
-    if (id && !preview_delete_pending && !preview_crop_mode) {
+    float zoom = preview_view.zoom();
+    if (id && preview_crop_mode) {
+        const bool selected = preview_crop_rect.z > preview_crop_rect.x && preview_crop_rect.w > preview_crop_rect.y;
+        ImGui::BeginDisabled(!selected);
+        if (ImGui::Button(text.save_crop)) {
+            const auto &r = preview_crop_rect;
+            const screenshots::Crop area{int(r.x), int(r.y), int(std::ceil(r.z)), int(std::ceil(r.w))};
+            const auto stem = screenshots::timestamp(settings->overlay_appearance.screenshot_datetime_format);
+            if (screenshot_api->submit(stem + "_crop", image->pixels.size(),
+                [image, area]{ return screenshots::crop(*image, area); }))
+                preview_crop_mode = false;
+            else
+                screenshot_notice(screenshots::Notice::failed);
+        }
+        same_line_if_fits(text.pin_crop);
+        if (ImGui::Button(text.pin_crop)) {
+            add_pin(preview_screenshot_path, preview_crop_rect);
+            preview_crop_mode = false;
+        }
+        ImGui::EndDisabled();
+        same_line_if_fits(translationCancel[current_language]);
+        if (ImGui::Button(translationCancel[current_language])) preview_crop_mode = false;
+    } else if (id && !preview_delete_pending) {
         if (ImGui::Button(translationPin[current_language])) add_pin(preview_screenshot_path);
         same_line_if_fits(text.copy);
         if (ImGui::Button(text.copy) && !gallery.copy(image)) screenshot_notice(screenshots::Notice::copy_failed);
-        same_line_if_fits(text.pin_crop);
-        const bool pin_crop = ImGui::Button(text.pin_crop);
-        same_line_if_fits(text.save_crop);
-        const bool save_crop = ImGui::Button(text.save_crop);
-        if (pin_crop || save_crop) {
-            save_crop_mode = save_crop;
+        same_line_if_fits(translationCrop[current_language]);
+        if (ImGui::Button(translationCrop[current_language])) {
             preview_crop_mode = true;
             preview_crop_drag = {};
-            preview_crop_rect = ImVec4(image->width * .1f, image->height * .1f, image->width * .9f, image->height * .9f);
+            preview_crop_rect = {};
         }
         same_line_if_fits(text.fit);
-        if (ImGui::Button(text.fit)) preview_zoom = 1.f;
+        if (ImGui::Button(text.fit)) zoom = 1.f;
         if (ImGui::GetContentRegionAvail().x > 145.f) ImGui::SameLine();
         ImGui::SetNextItemWidth(125.f);
-        ImGui::SliderFloat("##zoom", &preview_zoom, 1.f, 5.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("##zoom", &zoom, 1.f, screenshots::PreviewView::max_zoom, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", text.zoom_hint);
     }
 
-    ImGui::TextUnformatted(preview_screenshot_path.c_str());
-    const bool zoomed = !preview_crop_mode && preview_zoom > 1.f;
-    if (ImGui::BeginChild("##picture", {}, 0, zoomed ? ImGuiWindowFlags_HorizontalScrollbar : ImGuiWindowFlags_NoScrollbar)) {
+    ImGui::TextUnformatted(preview_crop_mode ? text.crop_hint : preview_screenshot_path.c_str());
+    // The canvas owns dragging and scrolling. Native child scrolling would
+    // also move the image on the frame after a wheel event.
+    if (ImGui::BeginChild("##picture", {}, 0, ImGuiWindowFlags_NoScrollbar |
+                          ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoMove)) {
+        const auto canvas = ImGui::GetContentRegionAvail();
         if (!id) {
             ImGui::TextDisabled("%s", slot && slot->failed ? text.failed : "...");
-        } else {
-            const auto view = ImGui::GetWindowSize();
-            const auto zoom = zoomed ? preview_zoom : 1.f;
-            const auto scale = zoom * std::min(view.x / image->width, view.y / image->height);
-            const ImVec2 size(image->width * scale, image->height * scale);
-            if (!zoomed) {
-                ImGui::SetScrollX(0);
-                ImGui::SetScrollY(0);
-            }
-            ImGui::SetCursorPos(ImVec2(std::max(0.f, (view.x - size.x) / 2),
-                                       std::max(0.f, (view.y - size.y) / 2)));
-            const ImVec2 pos = ImGui::GetCursorScreenPos();
-            ImGui::Image(id, size);
-            if (preview_crop_mode) {
-                const auto action = render_crop_editor(preview_crop_rect, preview_crop_drag, id,
-                                                       image->width, image->height, pos, size);
-                if (action == CropAction::Confirm) {
-                    const auto &r = preview_crop_rect;
-                    if (save_crop_mode) {
-                        const screenshots::Crop area{int(r.x), int(r.y), int(std::ceil(r.z)), int(std::ceil(r.w))};
-                        const auto stem = screenshots::timestamp(settings->overlay_appearance.screenshot_datetime_format);
-                        if (!screenshot_api->submit(stem + "_crop", image->pixels.size(),
-                            [image, area]{ return screenshots::crop(*image, area); }))
-                            screenshot_notice(screenshots::Notice::failed);
-                    } else {
-                        add_pin(preview_screenshot_path, r);
+        } else if (canvas.x > 0 && canvas.y > 0) {
+            const auto origin = ImGui::GetCursorScreenPos();
+            const auto fit = screenshots::PreviewRect::fit(canvas.x, canvas.y, float(image->width), float(image->height));
+            if (!preview_delete_pending) {
+                const auto &io = ImGui::GetIO();
+                if (zoom != preview_view.zoom())
+                    preview_view.zoom_at(fit, zoom, canvas.x * .5f, canvas.y * .5f);
+                if (ImGui::IsWindowHovered() && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                    if (io.KeyCtrl) {
+                        preview_view.wheel(fit, io.MouseWheel, io.MousePos.x - origin.x, io.MousePos.y - origin.y);
+                    } else if (io.MouseWheel || io.MouseWheelH) {
+                        const float step = 3.f * ImGui::GetFontSize();
+                        preview_view.pan(fit, step * (io.KeyShift ? io.MouseWheel : io.MouseWheelH),
+                                             step * (io.KeyShift ? 0.f : io.MouseWheel));
                     }
                 }
-                if (action != CropAction::Active) preview_crop_mode = save_crop_mode = false;
+                // During a crop the selection owns the left button. The wheel
+                // still works, and the selection remains in source coordinates.
+                if (!preview_crop_mode) {
+                    ImGui::InvisibleButton("##pan", canvas);
+                    if (preview_view.zoom() > 1.f) {
+                        if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+                            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left))
+                            preview_view.pan(fit, io.MouseDelta.x, io.MouseDelta.y);
+                    }
+                }
             }
+            const auto r = preview_view.bounds(fit);
+            const ImVec2 pos(origin.x + r.x, origin.y + r.y);
+            ImGui::GetWindowDrawList()->AddImage(id, pos, ImVec2(pos.x + r.w, pos.y + r.h));
+            if (preview_crop_mode)
+                render_crop_editor(preview_crop_rect, preview_crop_drag, id, image->width, image->height,
+                                   pos, ImVec2(r.w, r.h));
         }
     }
     ImGui::EndChild();
@@ -484,291 +516,92 @@ void Steam_Overlay::render_screenshot_preview()
 
 // -- Floating pinned screenshots --
 
-// Render the crop-rectangle editor overlay. The caller renders the FULL
-// image with UV (0,0)-(1,1) at img_min/img_size before calling this. This
-// function draws:
-//   1) a dim layer over the whole image,
-//   2) the image AGAIN, clipped to the selection rect, so the selection
-//      region looks "un-dimmed" while everything else is darkened,
-//   3) a bright border and 8 drag handles,
-//   4) a small toolbar with Confirm and Cancel buttons.
-// `tex_id` is the texture's GPU resource ID used for step 2.
-// `rect` is in source-pixel coordinates and is mutated in place. Returns
-// Active until the user clicks Confirm or Cancel.
-Steam_Overlay::CropAction Steam_Overlay::render_crop_editor(
-    ImVec4& rect, CropDragState& st,
-    ImTextureID tex_id,
-    uint32_t src_w, uint32_t src_h,
-    ImVec2 img_min, ImVec2 img_size)
+// The image is the drag target. Save, pin and cancel controls live outside
+// it so even a selection at the top-left corner can be adjusted.
+void Steam_Overlay::render_crop_editor(ImVec4& rect, CropDragState& st, ImTextureID tex_id,
+                                      uint32_t src_w, uint32_t src_h, ImVec2 img_min, ImVec2 img_size)
 {
-    const float kMinCropPx = std::min({20.f, float(src_w), float(src_h)});
-    constexpr float kHandlePx = 8.0f;
-    constexpr float kHandleHit = 10.0f;     // generous hit area for handles
+    if (!src_w || !src_h || img_size.x <= 0 || img_size.y <= 0) return;
+    ImGui::SetCursorScreenPos(img_min);
+    ImGui::InvisibleButton("##crop_area", img_size);
 
-    if (src_w == 0 || src_h == 0 || img_size.x <= 0 || img_size.y <= 0)
-        return CropAction::Active;
-
-    // Helper: convert source pixel coords -> screen rect
-    auto src_to_screen = [&](ImVec4 r) -> ImVec4 {
-        float sx = img_size.x / (float)src_w;
-        float sy = img_size.y / (float)src_h;
-        return ImVec4(img_min.x + r.x * sx,
-                      img_min.y + r.y * sy,
-                      img_min.x + r.z * sx,
-                      img_min.y + r.w * sy);
-    };
-    // Helper: convert screen point -> source pixel coords
-    auto screen_to_src = [&](ImVec2 p) -> ImVec2 {
-        float sx = (float)src_w / img_size.x;
-        float sy = (float)src_h / img_size.y;
-        return ImVec2((p.x - img_min.x) * sx,
-                      (p.y - img_min.y) * sy);
-    };
-    // Helper: clamp rect to image bounds
-    auto clamp_rect = [&](ImVec4 r) -> ImVec4 {
-        // When clamping x/y to 0, shift z/w by the same delta so the rect
-        // keeps its original width/height instead of collapsing to the
-        // minimum size.  This prevents a visible "collapse" when the user
-        // body-drags the selection off the left or top edge.
-        if (r.x < 0) {
-            r.z -= r.x;     // r.x is negative, so this adds |r.x| to r.z
-            r.x = 0;
-        }
-        if (r.y < 0) {
-            r.w -= r.y;     // r.y is negative, so this adds |r.y| to r.w
-            r.y = 0;
-        }
-        if (r.z > (float)src_w) r.z = (float)src_w;
-        if (r.w > (float)src_h) r.w = (float)src_h;
-        // Enforce minimum size
-        if (r.z - r.x < kMinCropPx) {
-            float c = (r.x + r.z) * 0.5f;
-            r.x = std::max(0.0f, c - kMinCropPx * 0.5f);
-            r.z = std::min((float)src_w, r.x + kMinCropPx);
-        }
-        if (r.w - r.y < kMinCropPx) {
-            float c = (r.y + r.w) * 0.5f;
-            r.y = std::max(0.0f, c - kMinCropPx * 0.5f);
-            r.w = std::min((float)src_h, r.y + kMinCropPx);
-        }
-        return r;
+    const float w = float(src_w), h = float(src_h);
+    const float sx = img_size.x / w, sy = img_size.y / h;
+    const auto mouse = ImGui::GetMousePos();
+    const float x = std::clamp((mouse.x - img_min.x) / sx, 0.f, w);
+    const float y = std::clamp((mouse.y - img_min.y) / sy, 0.f, h);
+    auto handles = [&] {
+        const float left = img_min.x + rect.x * sx, right = img_min.x + rect.z * sx;
+        const float top = img_min.y + rect.y * sy, bottom = img_min.y + rect.w * sy;
+        const float cx = (left + right) * .5f, cy = (top + bottom) * .5f;
+        return std::array<ImVec2, 8>{ImVec2(left, top), ImVec2(right, top), ImVec2(right, bottom),
+            ImVec2(left, bottom), ImVec2(cx, top), ImVec2(right, cy), ImVec2(cx, bottom), ImVec2(left, cy)};
     };
 
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-
-    // 1) Dim overlay over the whole image
-    dl->AddRectFilled(img_min,
-                      ImVec2(img_min.x + img_size.x, img_min.y + img_size.y),
-                      IM_COL32(0, 0, 0, 140));
-
-    // 2) Selection rect (clamped, drawn in screen coords)
-    rect = clamp_rect(rect);
-    ImVec4 sel_screen = src_to_screen(rect);
-    ImVec2 s0(sel_screen.x, sel_screen.y);
-    ImVec2 s1(sel_screen.z, sel_screen.w);
-
-    // Redraw the image in the selection area so the dim layer doesn't
-    // cover it. UV is mapped from the source's crop region.
-    if (tex_id) {
-        ImVec2 uv0(rect.x / (float)src_w, rect.y / (float)src_h);
-        ImVec2 uv1(rect.z / (float)src_w, rect.w / (float)src_h);
-        dl->AddImage(tex_id, s0, s1, uv0, uv1,
-                     IM_COL32(255, 255, 255, 255));
-    } else {
-        // Fallback: just a translucent white wash so the user can see the
-        // selection area is "different" from the dim surroundings.
-        dl->AddRectFilled(s0, s1, IM_COL32(255, 255, 255, 30));
-    }
-    // Border
-    dl->AddRect(s0, s1, IM_COL32(255, 255, 255, 255), 0.0f, 0, 2.0f);
-
-    // 3) 8 handles (4 corners + 4 edge midpoints)
-    ImVec2 corners[8] = {
-        ImVec2(s0.x, s0.y),                 // 0: TL
-        ImVec2(s1.x, s0.y),                 // 1: TR
-        ImVec2(s1.x, s1.y),                 // 2: BR
-        ImVec2(s0.x, s1.y),                 // 3: BL
-        ImVec2((s0.x + s1.x) * 0.5f, s0.y), // 4: T
-        ImVec2(s1.x, (s0.y + s1.y) * 0.5f), // 5: R
-        ImVec2((s0.x + s1.x) * 0.5f, s1.y), // 6: B
-        ImVec2(s0.x, (s0.y + s1.y) * 0.5f), // 7: L
-    };
-    for (int i = 0; i < 8; ++i) {
-        dl->AddRectFilled(
-            ImVec2(corners[i].x - kHandlePx * 0.5f, corners[i].y - kHandlePx * 0.5f),
-            ImVec2(corners[i].x + kHandlePx * 0.5f, corners[i].y + kHandlePx * 0.5f),
-            IM_COL32(255, 255, 255, 255));
-        dl->AddRect(
-            ImVec2(corners[i].x - kHandlePx * 0.5f, corners[i].y - kHandlePx * 0.5f),
-            ImVec2(corners[i].x + kHandlePx * 0.5f, corners[i].y + kHandlePx * 0.5f),
-            IM_COL32(0, 0, 0, 255), 0.0f, 0, 1.0f);
-    }
-
-    // 4) Toolbar (Confirm/Cancel) â€” rendered directly in the parent window
-    //    (no separate child window) to avoid input-routing issues where
-    //    clicks on the image get intercepted by the parent window's title
-    //    bar or the toolbar steals focus.  The background is drawn first
-    //    (via the draw list) so the buttons render on top of it.
-    const float tb_fp_x = 6.0f, tb_fp_y = 4.0f;
-    const float tb_gap = ImGui::GetStyle().ItemSpacing.x;
-    const ImVec2 confirm_sz = ImGui::CalcTextSize(translationConfirm[current_language]);
-    const ImVec2 cancel_sz  = ImGui::CalcTextSize(translationCancel[current_language]);
-    const float tb_w = (confirm_sz.x + tb_fp_x * 2) + tb_gap
-                     + (cancel_sz.x  + tb_fp_x * 2);
-    const float tb_h = std::max(confirm_sz.y, cancel_sz.y) + tb_fp_y * 2;
-    const ImVec2 tb_tl = img_min;
-    const ImVec2 tb_br(tb_tl.x + tb_w, tb_tl.y + tb_h);
-
-    // Draw background rounded rect BEFORE buttons so they stack on top
-    dl->AddRectFilled(tb_tl, tb_br, IM_COL32(0, 0, 0, 178), 4.0f);
-
-    // Render buttons into the parent window at the toolbar position
-    ImGui::SetCursorScreenPos(tb_tl);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(tb_fp_x, tb_fp_y));
-    ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.15f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(1, 1, 1, 0.25f));
-    ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(1, 1, 1, 1));
-
-    CropAction action = CropAction::Active;
-    if (ImGui::Button(translationConfirm[current_language])) {
-        action = CropAction::Confirm;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(translationCancel[current_language])) {
-        action = CropAction::Cancel;
-    }
-
-    ImGui::PopStyleColor(4);
-    ImGui::PopStyleVar();
-
-    ImVec2 toolbar_min = tb_tl;
-    ImVec2 toolbar_max = tb_br;
-
-    // 5) Mouse input â€” skip clicks that fall inside the toolbar so the
-    //    Confirm/Cancel buttons aren't treated as crop drags.
-    ImVec2 mouse = ImGui::GetMousePos();
-    bool mouse_in_toolbar = mouse.x >= toolbar_min.x && mouse.x <= toolbar_max.x
-                         && mouse.y >= toolbar_min.y && mouse.y <= toolbar_max.y;
-    bool mouse_in_image = ImGui::IsWindowHovered() && !mouse_in_toolbar
-                       && mouse.x >= img_min.x && mouse.x <= img_min.x + img_size.x
-                       && mouse.y >= img_min.y && mouse.y <= img_min.y + img_size.y;
-    bool mouse_down = ImGui::IsMouseDown(0);
-    bool mouse_clicked = ImGui::IsMouseClicked(0);
-
-    // Determine which handle (if any) the mouse is over
-    int hit_handle = -1;
-    if (mouse_in_image) {
-        for (int i = 0; i < 8; ++i) {
-            if (fabsf(mouse.x - corners[i].x) <= kHandleHit * 0.5f
-             && fabsf(mouse.y - corners[i].y) <= kHandleHit * 0.5f) {
-                hit_handle = i;
-                break;
+    int hovered = -1;
+    if (ImGui::IsItemHovered()) {
+        hovered = 9; // Draw a new selection, including the first drag anywhere in the preview.
+        if (rect.z > rect.x && rect.w > rect.y) {
+            if (x >= rect.x && x <= rect.z && y >= rect.y && y <= rect.w) hovered = 8;
+            const auto points = handles();
+            for (int i = 0; i < 8; ++i) {
+                if (std::abs(mouse.x - points[i].x) <= 5.f && std::abs(mouse.y - points[i].y) <= 5.f) {
+                    hovered = i;
+                    break;
+                }
             }
         }
     }
-    st.handle_hover = hit_handle;
 
-    // Cursor feedback based on what's being hovered
-    if (st.dragging) {
-        if (st.handle == 8) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        else if (st.handle >= 0 && st.handle <= 3) {
-            // Diagonal resize cursors
-            int diag = (st.handle == 0 || st.handle == 2) ? 0 : 1;
-            ImGui::SetMouseCursor(diag == 0 ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW);
-        } else if (st.handle >= 4 && st.handle <= 7) {
-            ImGui::SetMouseCursor((st.handle == 4 || st.handle == 6)
-                ? ImGuiMouseCursor_ResizeNS : ImGuiMouseCursor_ResizeEW);
-        }
-    } else if (hit_handle >= 0) {
-        if (hit_handle <= 3) {
-            int diag = (hit_handle == 0 || hit_handle == 2) ? 0 : 1;
-            ImGui::SetMouseCursor(diag == 0 ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW);
-        } else if (hit_handle >= 4 && hit_handle <= 7) {
-            ImGui::SetMouseCursor((hit_handle == 4 || hit_handle == 6)
-                ? ImGuiMouseCursor_ResizeNS : ImGuiMouseCursor_ResizeEW);
-        }
-    } else if (mouse_in_image && mouse.x >= s0.x && mouse.x <= s1.x
-            && mouse.y >= s0.y && mouse.y <= s1.y) {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+        st.handle = hovered;
+        if (hovered == 9) st.anchor = ImVec2(x, y);
+        else if (hovered == 8) st.anchor = ImVec2(x - rect.x, y - rect.y);
+        else st.anchor = ImVec2(hovered == 0 || hovered == 3 || hovered == 7 ? rect.z : rect.x,
+                                hovered == 0 || hovered == 1 || hovered == 4 ? rect.w : rect.y);
     }
-
-    if (!st.dragging) {
-        if (mouse_clicked && mouse_in_image) {
-            if (hit_handle >= 0) {
-                // Start handle drag
-                st.dragging = true;
-                st.handle = hit_handle;
-                st.start = mouse;
-                // Anchor: for corners, opposite corner. For edges, we
-                // preserve the opposite edge automatically by only mutating
-                // the dragged edge in the drag code below, so anchor isn't
-                // needed for edges.
-                if (hit_handle == 0) st.anchor = ImVec2(rect.z, rect.w);
-                else if (hit_handle == 1) st.anchor = ImVec2(rect.x, rect.w);
-                else if (hit_handle == 2) st.anchor = ImVec2(rect.x, rect.y);
-                else if (hit_handle == 3) st.anchor = ImVec2(rect.z, rect.y);
-            } else if (mouse.x >= s0.x && mouse.x <= s1.x
-                    && mouse.y >= s0.y && mouse.y <= s1.y) {
-                // Start body move
-                st.dragging = true;
-                st.handle = 8;
-                ImVec2 src_mouse = screen_to_src(mouse);
-                st.anchor = ImVec2(src_mouse.x - rect.x, src_mouse.y - rect.y);
-            } else {
-                // Click outside selection: start a fresh draw anchored at the
-                // click. The user drags to define the area.
-                ImVec2 src_mouse = screen_to_src(mouse);
-                st.dragging = true;
-                st.handle = 9;  // 9 = initial-draw mode
-                rect = ImVec4(src_mouse.x, src_mouse.y, src_mouse.x, src_mouse.y);
-                st.anchor = src_mouse;
+    const bool released = ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+    if (!ImGui::IsItemActive() && !released) st.handle = -1;
+    if (st.handle == 8) {
+        const float width = rect.z - rect.x, height = rect.w - rect.y;
+        const float left = std::clamp(x - st.anchor.x, 0.f, (std::max)(0.f, w - width));
+        const float top = std::clamp(y - st.anchor.y, 0.f, (std::max)(0.f, h - height));
+        rect = ImVec4(left, top, (std::min)(w, left + width), (std::min)(h, top + height));
+    } else if (st.handle >= 0) {
+        // Keep the opposite edge fixed even when dragging across it.
+        const auto select_axis = [](float anchor, float cursor, float extent, float &lo, float &hi) {
+            const float minimum = (std::min)(20.f, extent);
+            lo = (std::min)(anchor, cursor);
+            hi = (std::max)(anchor, cursor);
+            if (hi - lo < minimum) {
+                lo = std::clamp(cursor < anchor ? anchor - minimum : anchor, 0.f, extent - minimum);
+                hi = lo + minimum;
             }
-        }
-    } else {
-        // In-progress drag
-        if (!mouse_down) {
-            st.dragging = false;
-            st.handle = -1;
-        } else if (st.handle == 8) {
-            // Body move
-            ImVec2 src_mouse = screen_to_src(mouse);
-            float w = rect.z - rect.x;
-            float h = rect.w - rect.y;
-            float nx = src_mouse.x - st.anchor.x;
-            float ny = src_mouse.y - st.anchor.y;
-            rect = ImVec4(nx, ny, nx + w, ny + h);
-        } else if (st.handle == 9) {
-            // Initial draw
-            ImVec2 src_mouse = screen_to_src(mouse);
-            rect = ImVec4(st.anchor.x, st.anchor.y, src_mouse.x, src_mouse.y);
-            // Normalize in case the user drags right-to-left or bottom-to-top
-            if (rect.z < rect.x) std::swap(rect.x, rect.z);
-            if (rect.w < rect.y) std::swap(rect.y, rect.w);
-        } else {
-        // Handle drag. Corners (0-3) use the stored anchor; edges (4-7)
-        // mutate only the dragged edge and preserve the rest of the rect.
-        ImVec2 src_mouse = screen_to_src(mouse);
-        float ax = st.anchor.x, ay = st.anchor.y;
-        float mx = src_mouse.x, my = src_mouse.y;
-        switch (st.handle) {
-            case 0: rect = ImVec4(mx, my, ax, ay); break; // TL drag
-            case 1: rect = ImVec4(ax, my, mx, ay); break; // TR drag
-            case 2: rect = ImVec4(ax, ay, mx, my); break; // BR drag
-            case 3: rect = ImVec4(mx, ay, ax, my); break; // BL drag
-            case 4: rect = ImVec4(rect.x, my, rect.z, rect.w); break; // T
-            case 5: rect = ImVec4(rect.x, rect.y, mx, rect.w); break; // R
-            case 6: rect = ImVec4(rect.x, rect.y, rect.z, my); break; // B
-            case 7: rect = ImVec4(mx, rect.y, rect.z, rect.w); break; // L
-        }
-        // Normalize in case the drag inverted the rect
-        if (rect.z < rect.x) std::swap(rect.x, rect.z);
-        if (rect.w < rect.y) std::swap(rect.y, rect.w);
-        }
+        };
+        if (st.handle != 4 && st.handle != 6) select_axis(st.anchor.x, x, w, rect.x, rect.z);
+        if (st.handle != 5 && st.handle != 7) select_axis(st.anchor.y, y, h, rect.y, rect.w);
+    }
+    if (released) st.handle = -1;
+    switch (st.handle < 0 ? hovered : st.handle) {
+        case 0: case 2: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE); break;
+        case 1: case 3: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW); break;
+        case 4: case 6: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS); break;
+        case 5: case 7: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW); break;
+        case 8: ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); break;
+        default: break;
     }
 
-    rect = clamp_rect(rect);
-    return action;
+    if (rect.z <= rect.x || rect.w <= rect.y) return;
+    const auto points = handles();
+    auto *draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(img_min, ImVec2(img_min.x + img_size.x, img_min.y + img_size.y), IM_COL32(0, 0, 0, 140));
+    draw->AddImage(tex_id, points[0], points[2], ImVec2(rect.x / w, rect.y / h), ImVec2(rect.z / w, rect.w / h));
+    draw->AddRect(points[0], points[2], IM_COL32_WHITE, 0.f, 0, 2.f);
+    for (const auto &point : points) {
+        const ImVec2 lo(point.x - 4.f, point.y - 4.f), hi(point.x + 4.f, point.y + 4.f);
+        draw->AddRectFilled(lo, hi, IM_COL32_WHITE);
+        draw->AddRect(lo, hi, IM_COL32_BLACK);
+    }
 }
 
 void Steam_Overlay::render_pinned_screenshot()
@@ -777,32 +610,20 @@ void Steam_Overlay::render_pinned_screenshot()
 
     ImGui::PushFont(font_default);
 
-    // Track overlay state transitions once â€” applies to all pin windows.
-    auto &prev_overlay_state = pins_overlay_was_open;
-    bool overlay_opened = show_overlay && !prev_overlay_state;
-    prev_overlay_state = show_overlay;
+    const bool overlay_opened = show_overlay && !pins_overlay_was_open;
+    pins_overlay_was_open = show_overlay;
+    const auto &style = ImGui::GetStyle();
+    const float title_h = ImGui::GetFrameHeight();
+    const float controls_h = ImGui::GetFrameHeightWithSpacing();
+    const auto button_width = [&](const char *label) {
+        return ImGui::CalcTextSize(label).x + 2.f * style.FramePadding.x;
+    };
+    const float crop_width = show_overlay ? button_width(translationCrop[current_language]) : 0.f;
+    const float min_width = show_overlay ? style.ItemSpacing.x + (std::max)(crop_width + 60.f,
+        button_width(translationConfirm[current_language]) + button_width(translationCancel[current_language])) : 0.f;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
 
-    // Window-decoration overhead (needed for stable sizing)
-    const float pad_x = 2.0f * ImGui::GetStyle().WindowPadding.x;
-    const float pad_y = 2.0f * ImGui::GetStyle().WindowPadding.y;
-    const float title_bar_h = show_overlay ? ImGui::GetFrameHeight() : 0;
-    // Controls (separator + opacity slider) â€” accurately measured so no gap shows
-    const float controls_h = ImGui::GetFrameHeightWithSpacing()        // slider + its trailing spacing
-        + ImGui::GetStyle().ItemSpacing.y;                              // spacing above separator
-
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse;
-    if (!show_overlay) {
-        flags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove
-               | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoTitleBar
-               | ImGuiWindowFlags_NoScrollbar
-               | ImGuiWindowFlags_NoBringToFrontOnFocus
-               | ImGuiWindowFlags_NoFocusOnAppearing
-               | ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoNavInputs;
-    } else {
-        flags |= ImGuiWindowFlags_NoScrollbar;
-    }
-
-    // Phase 1: render each pin in its own window
     for (auto& pin : pinned_screenshots) {
         auto *slot = gallery_image(pin.path);
         if (!slot || slot->failed) {
@@ -812,233 +633,103 @@ void Steam_Overlay::render_pinned_screenshot()
         }
         const auto texture_id = slot->id();
         if (!texture_id) continue;
-        pin.pixels_w = slot->pixels->width;
-        pin.pixels_h = slot->pixels->height;
+        const float width = float(slot->pixels->width), height = float(slot->pixels->height);
         if (!show_overlay && pin.crop_mode) {
             pin.crop_rect = pin.crop_rect_prev;
             pin.crop_mode = false;
         }
-        if (!pin.pos_set) {
-            if (pin.crop_rect.z > pin.pixels_w || pin.crop_rect.w > pin.pixels_h) pin.crop_rect = {};
+        const auto &r = pin.crop_rect;
+        const bool cropped = !pin.crop_mode && r.z > r.x && r.w > r.y && r.z <= width && r.w <= height;
+        const float src_w = cropped ? r.z - r.x : width;
+        const float src_h = cropped ? r.w - r.y : height;
+        const ImVec2 uv0 = cropped ? ImVec2(r.x / width, r.y / height) : ImVec2(0, 0);
+        const ImVec2 uv1 = cropped ? ImVec2(r.z / width, r.w / height) : ImVec2(1, 1);
+        const auto tint = IM_COL32(255, 255, 255, int(pin.opacity * 255.f));
+
+        const bool first_frame = !pin.pos_set;
+        if (first_frame) {
+            if (!cropped) pin.crop_rect = {};
             if (!pin.restoring) {
-                float w = pin.crop_rect.z - pin.crop_rect.x, h = pin.crop_rect.w - pin.crop_rect.y;
-                if (w <= 0 || h <= 0) { w = float(pin.pixels_w); h = float(pin.pixels_h); }
-                const float scale = std::min(1.0f, kContextPinMaxDim / std::max(w, h));
-                pin.size = ImVec2(w * scale, h * scale);
+                const float scale = (std::min)(1.f, kContextPinMaxDim / (std::max)(src_w, src_h));
+                pin.size = ImVec2(src_w * scale, src_h * scale);
             }
             const auto display = ImGui::GetIO().DisplaySize;
-            pin.pos.x = std::clamp(pin.pos.x, 0.f, std::max(0.f, display.x - 100.f));
-            pin.pos.y = std::clamp(pin.pos.y, 0.f, std::max(0.f, display.y - 60.f));
+            pin.pos.x = std::clamp(pin.pos.x, 0.f, (std::max)(0.f, display.x - 100.f));
+            pin.pos.y = std::clamp(pin.pos.y, 0.f, (std::max)(0.f, display.y - 60.f));
+            pin.pos_set = true;
+        }
+
+        // Draw exactly the same image rectangle with and without the controls.
+        // During gameplay there is no window, padding, background or hit target.
+        auto draw_image = [&](ImDrawList *draw, ImVec2 origin) {
+            const auto fit = screenshots::PreviewRect::fit(pin.size.x, pin.size.y, src_w, src_h);
+            const ImVec2 pos(origin.x + fit.x, origin.y + fit.y);
+            draw->AddImage(texture_id, pos, ImVec2(pos.x + fit.w, pos.y + fit.h), uv0, uv1, tint);
+            if (pin.crop_mode)
+                render_crop_editor(pin.crop_rect, pin.crop_drag, texture_id, slot->pixels->width,
+                                   slot->pixels->height, pos, ImVec2(fit.w, fit.h));
+        };
+        if (!show_overlay) {
+            draw_image(ImGui::GetBackgroundDrawList(), ImVec2(pin.pos.x, pin.pos.y + title_h));
+            continue;
         }
 
         char wnd_id[64];
         snprintf(wnd_id, sizeof(wnd_id), translationPinnedScreenshots[current_language],
                  (unsigned long long)pin.id);
-
-        // Position (deferred until first manual move)
-        bool first_frame = !pin.pos_set;
-
-        // Always snap window to image display size when not actively resizing
-        // (lets user resize while mouse is held, trims excess on release)
-        bool mouse_down = ImGui::IsMouseDown(0);
-        if (!mouse_down || first_frame) {
-            ImVec2 img = pin.image_disp;
-            bool valid = img.x >= 50.0f && img.y >= 30.0f;
-            if (!valid && pin.pixels_w > 0 && pin.pixels_h > 0 && pin.size.x > 0 && pin.size.y > 0) {
-                // Fallback: derive from pin.size via aspect ratio.
-                // If no crop rect set, use the full image dimensions.
-                float fw = (float)pin.pixels_w, fh = (float)pin.pixels_h;
-                float crop_w = (pin.crop_rect.z > pin.crop_rect.x)
-                             ? (pin.crop_rect.z - pin.crop_rect.x) : fw;
-                float crop_h = (pin.crop_rect.w > pin.crop_rect.y)
-                             ? (pin.crop_rect.w - pin.crop_rect.y) : fh;
-                crop_w = std::max(1.0f, crop_w);
-                crop_h = std::max(1.0f, crop_h);
-                float s = std::min(pin.size.x / crop_w, pin.size.y / crop_h);
-                img = ImVec2(crop_w * s, crop_h * s);
-                valid = img.x >= 50.0f && img.y >= 30.0f;
-            }
-            if (!valid) {
-                img = ImVec2(std::max(pin.size.x, 50.0f), std::max(pin.size.y, 30.0f));
-            }
-
-            // New outer window size after snap
-            ImVec2 new_size = show_overlay
-                ? ImVec2(img.x + pad_x, img.y + controls_h + pad_y + title_bar_h)
-                : ImVec2(img.x + pad_x, img.y + pad_y);
-
-            // Re-center window on the image so both left and right edges
-            // adjust toward the image when the resize grip is released.
-            // pin.size is the content area from the previous frame; the
-            // previous outer size adds the same overhead we just applied.
-            if (pin.size.x > 0 && pin.size.y > 0) {
-                pin.pos.x += (pin.size.x - img.x) * 0.5f;
-                pin.pos.y += (pin.size.y - img.y) * 0.5f;
-            }
-
-            ImGui::SetNextWindowPos(pin.pos, ImGuiCond_Always);
-
-            // Hysteresis: only change window size when the difference is
-            // meaningful (>0.5px).  The snap+rendering feedback loop
-            // (SetNextWindowSize â†’ outer â†’ avail â†’ image_disp â†’ new_size)
-            // can accumulate sub-pixel float error frame by frame,
-            // causing continuous visible shrinking/growing.  Skipping
-            // SetNextWindowSize when the change is negligible locks the
-            // window to its current actual size and breaks the loop.
-            if (first_frame ||
-                pin.last_outer.x == 0.0f || pin.last_outer.y == 0.0f ||
-                fabsf(new_size.x - pin.last_outer.x) > 0.5f ||
-                fabsf(new_size.y - pin.last_outer.y) > 0.5f) {
-                ImGui::SetNextWindowSize(new_size, ImGuiCond_Always);
-            }
-        } else {
-            ImGui::SetNextWindowPos(pin.pos, first_frame
-                ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+        ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
+                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground;
+        if (pin.crop_mode) flags |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize;
+        if (first_frame || overlay_opened || (!pin.crop_mode && !ImGui::IsMouseDown(ImGuiMouseButton_Left))) {
+            // Fit to the resized image once the pointer is released. Round up
+            // to avoid losing a pixel on every frame for fractional aspect ratios.
+            const auto fit = screenshots::PreviewRect::fit(pin.size.x, pin.size.y, src_w, src_h);
+            const float w = (std::max)(min_width, std::ceil((std::min)(fit.w, pin.size.x)));
+            const float h = (std::max)(30.f, std::ceil((std::min)(fit.h, pin.size.y)));
+            ImGui::SetNextWindowPos(ImVec2(pin.pos.x + (pin.size.x - w) * .5f,
+                                           pin.pos.y + (pin.size.y - h) * .5f));
+            ImGui::SetNextWindowSize(ImVec2(w, h + controls_h + title_h));
         }
-        pin.pos_set = true;
-
-        ImGui::SetNextWindowSizeConstraints(ImVec2(100, 60), ImVec2(8192, 8192));
-        ImGui::SetNextWindowBgAlpha(pin.opacity);
-
-        // In crop mode, prevent the user from accidentally moving/resizing the
-        // pin window (window movement during drag-to-select is confusing).
-        ImGuiWindowFlags crop_flags = flags;
-        if (pin.crop_mode) {
-            crop_flags |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize;
-        }
-
-        if (ImGui::Begin(wnd_id, &pin.open, crop_flags)) {
-            // Bring pin to front when requested (new pin, overlay opens)
-            if (show_overlay && (overlay_opened || pin.focus_requested)) {
+        ImGui::SetNextWindowSizeConstraints(ImVec2(min_width, 30.f + controls_h + title_h), ImVec2(8192, 8192));
+        if (ImGui::Begin(wnd_id, &pin.open, flags)) {
+            if (overlay_opened || pin.focus_requested) {
                 ImGui::SetWindowFocus(wnd_id);
                 pin.focus_requested = false;
             }
-
-            ImVec2 avail = ImGui::GetContentRegionAvail();
-            float image_avail_y = show_overlay ? avail.y - controls_h : avail.y;
-
-            // Normalize crop_rect: (0,0,0,0) = no crop (show full image).
-            // Non-zero but inverted rects are clamped to image bounds as a safety net.
-            if (pin.crop_rect.z <= pin.crop_rect.x || pin.crop_rect.w <= pin.crop_rect.y) {
-                if (pin.crop_rect.x != 0 || pin.crop_rect.y != 0 ||
-                    pin.crop_rect.z != 0 || pin.crop_rect.w != 0) {
-                    // Non-zero degenerate rect â€” clamp to bounds
-                    pin.crop_rect.x = std::max(0.0f, std::min((float)pin.pixels_w,  pin.crop_rect.x));
-                    pin.crop_rect.y = std::max(0.0f, std::min((float)pin.pixels_h,  pin.crop_rect.y));
-                    pin.crop_rect.z = std::max(pin.crop_rect.x, std::min((float)pin.pixels_w,  pin.crop_rect.z));
-                    pin.crop_rect.w = std::max(pin.crop_rect.y, std::min((float)pin.pixels_h,  pin.crop_rect.w));
-                }
-                // Zero rect (0,0,0,0) is left as-is â€” means "no crop"
-            }
-
-            // In crop_mode we render the FULL image so the user can see the source
-            // to crop from; the dim overlay + selection rect is drawn on top.
-            // Otherwise we render only the cropped region via UV mapping.
-            // (0,0,0,0) crop_rect = no crop = show full image.
-            bool has_crop = pin.crop_rect.z > pin.crop_rect.x
-                         && pin.crop_rect.w > pin.crop_rect.y;
-            float src_w = (pin.crop_mode || !has_crop) ? (float)pin.pixels_w
-                                                       : (pin.crop_rect.z - pin.crop_rect.x);
-            float src_h = (pin.crop_mode || !has_crop) ? (float)pin.pixels_h
-                                                       : (pin.crop_rect.w - pin.crop_rect.y);
-            ImVec2 uv0 = (pin.crop_mode || !has_crop) ? ImVec2(0, 0)
-                                                       : ImVec2(pin.crop_rect.x / (float)pin.pixels_w,
-                                                                pin.crop_rect.y / (float)pin.pixels_h);
-            ImVec2 uv1 = (pin.crop_mode || !has_crop) ? ImVec2(1, 1)
-                                                       : ImVec2(pin.crop_rect.z / (float)pin.pixels_w,
-                                                                pin.crop_rect.w / (float)pin.pixels_h);
-
-            // Draw image at correct aspect ratio within available space
-            ImVec2 img_screen_pos = ImVec2(0, 0);
-            ImVec2 img_screen_size = ImVec2(0, 0);
-            if (pin.pixels_w > 0 && pin.pixels_h > 0 && avail.x > 0 && image_avail_y > 0
-                && src_w > 0 && src_h > 0) {
-                float scale = std::min(avail.x / src_w, image_avail_y / src_h);
-                float disp_w = src_w * scale;
-                float disp_h = src_h * scale;
-
-                // Snap the constrained axis to the exact avail dimension to
-                // prevent float-arithmetic drift: src_w * (avail.x / src_w)
-                // may not equal avail.x exactly in IEEE 754, causing a tiny
-                // sub-pixel error every frame that compounds.
-                if (avail.x * src_h <= image_avail_y * src_w)
-                    disp_w = avail.x;   // width-constrained
-                else
-                    disp_h = image_avail_y;  // height-constrained
-
-                float off_x = (avail.x - disp_w) * 0.5f;
-                if (off_x > 0) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + off_x);
-
-                ImDrawList* dl = ImGui::GetWindowDrawList();
-                ImVec2 p0 = ImGui::GetCursorScreenPos();
-                dl->AddImage(texture_id, p0,
-                    ImVec2(p0.x + disp_w, p0.y + disp_h),
-                    uv0, uv1,
-                    IM_COL32(255, 255, 255, (int)(pin.opacity * 255.0f)));
-                ImGui::Dummy(ImVec2(disp_w, disp_h));
-
-                // Track actual image display size for closed-state shrink-wrapping
-                pin.image_disp = ImVec2(disp_w, disp_h);
-                img_screen_pos = p0;
-                img_screen_size = ImVec2(disp_w, disp_h);
-            }
-
+            pin.pos = ImGui::GetWindowPos();
+            const auto avail = ImGui::GetContentRegionAvail();
+            pin.size = ImVec2(avail.x, (std::max)(1.f, avail.y - controls_h));
+            const auto origin = ImGui::GetCursorScreenPos();
+            draw_image(ImGui::GetWindowDrawList(), origin);
+            ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + pin.size.y + style.ItemSpacing.y));
             if (pin.crop_mode) {
-                if (img_screen_size.x > 0 && img_screen_size.y > 0
-                    && pin.pixels_w > 0 && pin.pixels_h > 0) {
-                    ImTextureID tex = texture_id;
-                    CropAction act = render_crop_editor(pin.crop_rect, pin.crop_drag,
-                        tex, pin.pixels_w, pin.pixels_h,
-                        img_screen_pos, img_screen_size);
-                    if (act == CropAction::Confirm) {
-                        // Clamp the final rect to source bounds (clamp_rect is
-                        // already called inside render_crop_editor, so this is
-                        // a no-op safety net)
-                        pin.crop_mode = false;
-                        pin.focus_requested = false;
-                        // Reset image_disp so the next frame recalculates the
-                        // window size from the (now smaller) crop_rect instead
-                        // of reusing the last crop-mode full-image size.
-                        pin.image_disp = ImVec2(0, 0);
-                    } else if (act == CropAction::Cancel) {
-                        pin.crop_rect = pin.crop_rect_prev;
-                        pin.crop_mode = false;
-                    }
+                if (ImGui::Button(translationConfirm[current_language])) pin.crop_mode = false;
+                ImGui::SameLine();
+                if (ImGui::Button(translationCancel[current_language])) {
+                    pin.crop_rect = pin.crop_rect_prev;
+                    pin.crop_mode = false;
                 }
-            } else if (show_overlay) {
-                ImGui::Separator();
-                ImGui::SliderFloat(translationOpacity[current_language], &pin.opacity, 0.1f, 1.0f, "%.2f");
+            } else {
+                const char *opacity = translationOpacity[current_language];
+                const float slider = avail.x - crop_width - style.ItemSpacing.x;
+                const float label = ImGui::CalcTextSize(opacity).x + style.ItemInnerSpacing.x;
+                const bool compact = slider < label + 60.f;
+                ImGui::SetNextItemWidth(compact ? slider : slider - label);
+                ImGui::SliderFloat(compact ? "##opacity" : opacity, &pin.opacity, .1f, 1.f, "%.2f",
+                                   ImGuiSliderFlags_AlwaysClamp);
+                if (compact && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", opacity);
                 ImGui::SameLine();
                 if (ImGui::Button(translationCrop[current_language])) {
                     pin.crop_rect_prev = pin.crop_rect;
                     pin.crop_drag = {};
                     pin.crop_mode = true;
-                    if (!has_crop) pin.crop_rect = ImVec4(0, 0, float(pin.pixels_w), float(pin.pixels_h));
+                    if (!cropped) pin.crop_rect = ImVec4(0, 0, width, height);
                 }
             }
-
-            if (show_overlay) {
-                pin.pos = ImGui::GetWindowPos();
-                // Use the actual content region avail (from GetContentRegionAvail)
-                // instead of deriving from outer size minus estimated overhead,
-                // so there is zero mismatch between what the rendering sees
-                // and what the snap uses for sizing and re-centering next frame.
-                pin.size = ImVec2(avail.x, image_avail_y);
-                if (pin.size.x < 50.0f) pin.size.x = 50.0f;
-                if (pin.size.y < 30.0f) pin.size.y = 30.0f;
-            } else {
-                // Track position and size even with overlay closed so the first
-                // overlay-on frame doesn't work with stale values.
-                pin.pos = ImGui::GetWindowPos();
-                pin.size = ImVec2(avail.x, avail.y);
-            }
-            // Record the actual window outer size for the next frame's
-            // hysteresis comparison.  Must come after the window has been
-            // fully sized and positioned by ImGui::Begin+SetNextWindowSize.
-            pin.last_outer = ImGui::GetWindowSize();
         }
         ImGui::End();
     }
+    ImGui::PopStyleVar(2);
 
     pinned_screenshots.erase(std::remove_if(pinned_screenshots.begin(), pinned_screenshots.end(),
         [](const auto &pin) { return !pin.open; }), pinned_screenshots.end());

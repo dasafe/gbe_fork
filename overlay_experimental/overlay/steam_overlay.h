@@ -21,6 +21,7 @@ class Steam_Screenshots;
 #include "overlay/vr_overlay.h"
 #include "overlay/controller_toggle.h"
 #include "overlay/screenshot_gallery.h"
+#include "overlay/screenshot_view.h"
 
 static constexpr size_t max_chat_len = 768;
 
@@ -241,35 +242,28 @@ class Steam_Overlay
     std::string preview_screenshot_path;
     bool preview_open_active = false;
     bool preview_crop_mode = false;
-    bool save_crop_mode = false;
     bool preview_delete_pending = false;
-    float preview_zoom = 1.f;
+    screenshots::PreviewView preview_view;
     ImVec4 preview_crop_rect{};
     bool show_delete_confirmation = false;
 
     // Drag state for the crop-rectangle editor. Used by both the pin and the
     // preview crop flows. `handle` follows the same convention as in the
     // editor implementation: 0..3 = corners (TL, TR, BR, BL), 4..7 = edge
-    // midpoints (T, R, B, L), 8 = body move, -1 = none.
+    // midpoints (T, R, B, L), 8 = body move, 9 = draw, -1 = none.
     struct CropDragState {
-        bool dragging = false;
-        ImVec2 start = { 0, 0 };
         int handle = -1;
         ImVec2 anchor = { 0, 0 };        // opposite corner / body offset
-        int handle_hover = -1;            // -1 = none
     };
 
     struct PinnedScreenshot {
         uint64_t id;                              // unique per-pin ID for ImGui window identity
         std::string path;
         bool restoring = false;
-        uint32_t pixels_w = 0, pixels_h = 0;
         float opacity = 1.0f;
         bool pos_set = false;
         ImVec2 pos = { 100, 100 };
         ImVec2 size = { 320, 180 };
-        ImVec2 image_disp = { 0, 0 };             // actual image display size (capped by aspect ratio)
-        ImVec2 last_outer = { 0, 0 };             // actual window outer size from last frame (drift guard)
         bool focus_requested = false;              // true to bring window to front on next frame
         bool open = true;                          // tracks window close-button (X) state
         ImVec4 crop_rect = { 0, 0, 0, 0 };         // crop region (x0,y0,x1,y1) in source pixels; (0,0,0,0) = no crop (show full image)
@@ -340,18 +334,9 @@ class Steam_Overlay
     // one preview exists at a time.
     CropDragState preview_crop_drag{};
 
-    // Renders the crop-rectangle editor over a displayed image. `rect` is
-    // (x0, y0, x1, y1) in source pixels and is mutated in place. `tex_id` is
-    // the texture resource; it's used to redraw the image inside the
-    // selection area so the dim overlay outside doesn't cover it. Returns
-    // Active while the user keeps editing, Confirm when the Confirm button
-    // is clicked (caller applies the crop), Cancel when Cancel is clicked
-    // (caller discards).
-    enum class CropAction { Active, Confirm, Cancel };
-    CropAction render_crop_editor(ImVec4& rect, CropDragState& st,
-                                  ImTextureID tex_id,
-                                  uint32_t src_w, uint32_t src_h,
-                                  ImVec2 img_min, ImVec2 img_size);
+    // Draw and edit a selection in source pixels. The caller owns the action buttons.
+    void render_crop_editor(ImVec4& rect, CropDragState& st, ImTextureID tex_id,
+                            uint32_t src_w, uint32_t src_h, ImVec2 img_min, ImVec2 img_size);
 
     static void on_screenshot_captured(const InGameOverlay::ScreenshotCallbackParameter_t* screenshot, void* userParameter);
 

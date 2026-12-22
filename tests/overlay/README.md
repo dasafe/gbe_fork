@@ -36,7 +36,7 @@ system clipboard.
 | `percentage_tests.cpp` | None | Validation, ordering, rarity boundaries, preserving unrelated JSON and refusing stale writes |
 | `playtime_tests.cpp` | `dll/playtime.cpp` | Focus transitions, long sessions, periodic checkpoints and preservation of old or invalid files |
 | `screenshot_tests.cpp` | `dll/screenshot_library.cpp` and `dll/screenshot_format.cpp` | Pixel layouts, HDR, row stride, queue priority, crop size and colliding filenames |
-| `gallery_tests.cpp` | `dll/screenshot_library.cpp` and `overlay_experimental/overlay/screenshot_gallery.cpp` | Delayed textures, shared previews, sorting, favorites, pin restoration and confirmed deletion |
+| `gallery_tests.cpp` | `dll/screenshot_library.cpp` and `overlay_experimental/overlay/screenshot_gallery.cpp` | Pointer-centered zoom, pan limits, delayed textures, shared previews, sorting, favorites, pin restoration and confirmed deletion |
 | `screenshot_api_tests.cpp` | `dll/screenshot_library.cpp` and `dll/steam_screenshots.cpp` | Hook routing, callbacks, lifetime of imported files, VR pairs and metadata |
 
 The storage test uses the same release headers and generated protocol headers as
@@ -48,6 +48,28 @@ containing `InGameOverlay/RendererHook.h`. For the API test use the emulator's
 release includes, generated protocol headers and `EMU_RELEASE_BUILD`. The test
 supplies its own storage and callback adapters. Leave the regular implementations
 of those adapters out of its link step.
+
+## Desktop overlay checks
+
+* Set the general background alpha below 1. The screenshot gallery and preview
+  should be as opaque as the achievements window.
+* Open landscape and portrait images. Hold Ctrl and turn the wheel over a
+  detail. It should stay under the pointer until the view reaches an edge.
+  Drag to pan, then use **Fit** and check that changing pictures resets zoom.
+* Choose **Crop** and drag the first selection in both directions. Move it
+  against an edge and adjust the handles. The window should stay still.
+  Zoom again and check the same source area remains selected.
+* **Save crop** should create a separate gallery entry and leave the original
+  intact. **Pin crop** should display the selection without saving another
+  file. Try editing and cancelling a second crop on that pin.
+* Adjust pin opacity, then close and reopen the overlay. During gameplay,
+  only the selected pixels should be visible, with no background or border.
+  Check small and tall crops for movement or gradual resizing.
+* With notification title bolding disabled, check long titles, hidden titles
+  and percentages in the achievement list at different window widths.
+* Automatic backups should remain silent. A successful manual backup should
+  display a confirmation for three seconds. Empty and failed attempts should
+  leave no confirmation.
 
 ## SteamVR checks
 
