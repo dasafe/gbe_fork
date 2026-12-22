@@ -1301,17 +1301,28 @@ ImVec4 Steam_Overlay::get_notification_bg_rgba_safe()
 }
 
 // Overstrike using the same wrap width without creating a second layout item.
-static void draw_achievement_title(const char *text, bool bold, bool wrap)
+static void draw_achievement_title(const char *text, bool bold, float width = 0.f)
 {
-    const float width = wrap ? ImGui::GetContentRegionAvail().x : 0.0f;
-    if (wrap) ImGui::TextWrapped("%s", text);
-    else ImGui::TextUnformatted(text);
+    if (width <= 0.f) width = (std::max)(1.f, ImGui::GetContentRegionAvail().x);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
     if (bold && ImGui::IsItemVisible()) {
         auto pos = ImGui::GetItemRectMin();
         pos.x += 1.0f;
         ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(), pos,
             ImGui::GetColorU32(ImGuiCol_Text), text, nullptr, width);
     }
+}
+
+// List titles follow the interface font, independently of notification styling.
+static constexpr float list_title_scale = 1.10f;
+
+static void draw_achievement_list_title(const char *text, float width)
+{
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * list_title_scale);
+    draw_achievement_title(text, true, (std::max)(1.f, width - 1.f));
+    ImGui::PopFont();
 }
 
 using achievement_effect::Rarity;
@@ -1475,7 +1486,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                         }
                         ImGui::TableSetColumnIndex(1);
                         ImGui::PushFont(font_ach_title);
-                        draw_achievement_title(ach.title.c_str(), settings->overlay_appearance.font_ach_title_bold, true);
+                        draw_achievement_title(ach.title.c_str(), settings->overlay_appearance.font_ach_title_bold);
                         ImGui::PopFont();
                         if (ach.description.size()) {
                             ImGui::PushFont(font_ach_desc);
@@ -1486,7 +1497,7 @@ void Steam_Overlay::build_notifications(float width, float height)
                         ImGui::EndTable();
                     } else {
                         ImGui::PushFont(font_ach_title);
-                        draw_achievement_title(ach.title.c_str(), settings->overlay_appearance.font_ach_title_bold, true);
+                        draw_achievement_title(ach.title.c_str(), settings->overlay_appearance.font_ach_title_bold);
                         ImGui::PopFont();
                         if (ach.description.size()) {
                             ImGui::PushFont(font_ach_desc);
@@ -2574,12 +2585,19 @@ void Steam_Overlay::render_main_window()
                         }
                     }
 
-                    draw_achievement_title(hidden ? translationHiddenAchievement[current_language] : x.title.c_str(),
-                        settings->overlay_appearance.font_ach_title_bold, false);
-                    if (x.unlock_percentage >= 0.0f) {
-                        const auto percentage = achievement_effect::percentage_text(x.unlock_percentage);
+                    const float left = ImGui::GetCursorPosX();
+                    const float available = ImGui::GetContentRegionAvail().x;
+                    const auto percentage = x.unlock_percentage >= 0.0f
+                        ? achievement_effect::percentage_text(x.unlock_percentage) : std::string{};
+                    const float percent_width = ImGui::CalcTextSize(percentage.c_str()).x;
+                    const float remaining = available - percent_width - ImGui::GetStyle().ItemSpacing.x;
+                    const bool beside_title = !percentage.empty() && remaining >= 5.f * ImGui::GetFontSize();
+                    draw_achievement_list_title(hidden ? translationHiddenAchievement[current_language] : x.title.c_str(),
+                                                beside_title ? remaining : available);
+                    if (!percentage.empty()) {
                         const char *pct_buf = percentage.c_str();
-                        ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(pct_buf).x);
+                        if (beside_title) ImGui::SameLine();
+                        ImGui::SetCursorPosX(left + (std::max)(0.f, available - percent_width));
                         if (tier != Rarity::common) {
                             const ImU32 color = tier == Rarity::legendary ? achievement_edge(tier, 255) : achievement_glow(tier, 255);
                             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s", pct_buf);
@@ -2595,7 +2613,7 @@ void Steam_Overlay::render_main_window()
                         ImGui::PopID();
 
                         if (show) {
-                            draw_achievement_title(x.title.c_str(), settings->overlay_appearance.font_ach_title_bold, true);
+                            draw_achievement_list_title(x.title.c_str(), ImGui::GetContentRegionAvail().x);
                             ImGui::TextWrapped("%s", x.description.c_str());
                         }
                     } else {
@@ -2620,7 +2638,8 @@ void Steam_Overlay::render_main_window()
                     const float start = ImGui::GetCursorPosY();
                     const float top = ImGui::GetScrollY() - start;
                     const float estimate = (std::max)(settings->overlay_appearance.icon_size,
-                        3.0f * ImGui::GetTextLineHeightWithSpacing()) + 2.0f * ImGui::GetStyle().ItemSpacing.y;
+                        3.0f * ImGui::GetTextLineHeightWithSpacing() + (list_title_scale - 1.f) * ImGui::GetFontSize())
+                        + 2.0f * ImGui::GetStyle().ItemSpacing.y;
                     rows.prepare(indices.size(), ImGui::GetContentRegionAvail().x, estimate);
                     rows.visible(top, top + ImGui::GetWindowHeight(), [&](size_t i, float y) {
                         ImGui::SetCursorPosY(start + y);
